@@ -3,10 +3,35 @@ import path from 'node:path';
 import { google } from 'googleapis';
 import { TABLE_DEFINITIONS, columnLetter, normalizeHeaderKey } from './schema.js';
 
+function normalizePrivateKey(rawKey) {
+  if (!rawKey) return '';
+  let key = String(rawKey).trim();
+  // Strip accidental surrounding quotes from Vercel / .env paste
+  if (
+    (key.startsWith('"') && key.endsWith('"')) ||
+    (key.startsWith("'") && key.endsWith("'"))
+  ) {
+    key = key.slice(1, -1);
+  }
+  key = key.replace(/\\\\n/g, '\n').replace(/\\n/g, '\n').replace(/\r\n/g, '\n').trim();
+
+  // Re-wrap PEM header/footer cleanly if newlines inside body were collapsed into spaces
+  const pemMatch = key.match(
+    /-----BEGIN ([A-Z ]+)-----\s*([\s\S]+?)\s*-----END ([A-Z ]+)-----/
+  );
+  if (pemMatch) {
+    const label = pemMatch[1];
+    const body = pemMatch[2].replace(/\s+/g, '');
+    const wrapped = body.match(/.{1,64}/g)?.join('\n') || body;
+    return `-----BEGIN ${label}-----\n${wrapped}\n-----END ${label}-----\n`;
+  }
+  return key;
+}
+
 export function getGoogleSheetsClient() {
-  let email = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
-  let privateKey = process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n');
-  const spreadsheetId = process.env.GOOGLE_SHEETS_SPREADSHEET_ID;
+  let email = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL?.trim();
+  let privateKey = normalizePrivateKey(process.env.GOOGLE_PRIVATE_KEY);
+  const spreadsheetId = process.env.GOOGLE_SHEETS_SPREADSHEET_ID?.trim();
 
   const keyFile =
     process.env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE || process.env.GOOGLE_APPLICATION_CREDENTIALS;
@@ -16,7 +41,7 @@ export function getGoogleSheetsClient() {
       : path.resolve(process.cwd(), keyFile);
     const json = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
     email = email || json.client_email;
-    privateKey = privateKey || json.private_key;
+    privateKey = privateKey || normalizePrivateKey(json.private_key);
   }
 
   if (!email || !privateKey || !spreadsheetId) {
