@@ -1,5 +1,31 @@
 import { NextResponse } from 'next/server';
-import { google } from 'googleapis';
+import { getGoogleSheetsClient } from '@/lib/sheets/client';
+import { getSharedRepository } from '@/lib/sheets/repository';
+
+export async function GET() {
+  try {
+    const { sheets, spreadsheetId } = getGoogleSheetsClient();
+    const meta = await sheets.spreadsheets.get({
+      spreadsheetId,
+      fields: 'properties.title,sheets.properties.title',
+    });
+
+    const spreadsheetTitle = meta.data.properties?.title || 'Google Sheet';
+    const repo = getSharedRepository();
+    const leads = await repo.getAll('leads');
+
+    return NextResponse.json({
+      connected: true,
+      spreadsheetTitle,
+      sheetName: 'Leads',
+      remoteRowCount: leads.length,
+      spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}`,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unable to reach Google Sheets';
+    return NextResponse.json({ connected: false, error: message }, { status: 200 });
+  }
+}
 
 export async function POST(req) {
   try {
@@ -9,36 +35,37 @@ export async function POST(req) {
       return NextResponse.json({ error: 'No leads provided to sync.' }, { status: 400 });
     }
 
-    const auth = new google.auth.JWT({
-      email: process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
-      key: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
-      scopes: ['https://www.googleapis.com/auth/spreadsheets'],
-    });
-
-    const sheets = google.sheets({ version: 'v4', auth });
     const syncedAt = new Date().toISOString();
-
-    const rows = leads.map((lead) => [
-      lead.id,
-      (lead.name || '').trim(),
-      (lead.business || '').trim(),
-      (lead.email || '').trim().toLowerCase(),
-      lead.verification || 'Unverified',
-      syncedAt,
-    ]);
-
-    const response = await sheets.spreadsheets.values.append({
-      spreadsheetId: process.env.GOOGLE_SHEETS_SPREADSHEET_ID,
-      range: 'Leads!A:F',
-      valueInputOption: 'USER_ENTERED',
-      requestBody: {
-        values: rows,
-      },
+    const normalized = leads.map((lead) => {
+      const fullName = (lead.name || '').trim();
+      const parts = fullName ? fullName.split(/\s+/) : [];
+      return {
+        id: lead.id,
+        name: fullName,
+        first_name: lead.first_name || parts[0] || '',
+        last_name: lead.last_name || (parts.length > 1 ? parts.slice(1).join(' ') : ''),
+        business: (lead.business || '').trim(),
+        email: (lead.email || '').trim().toLowerCase(),
+        verification: lead.verification || 'Unverified',
+        list_name: (lead.list_name || '').trim(),
+        timezone: (lead.timezone || '').trim(),
+        custom_fields_json: lead.custom_fields_json || {},
+        source: lead.source || 'Manual',
+        created_at: lead.created_at || syncedAt,
+        synced_at: syncedAt,
+      };
     });
+
+    const repo = getSharedRepository();
+    const { updated, appended } = await repo.upsertRows('leads', normalized, 'email');
 
     return NextResponse.json({
       success: true,
-      updatedRows: response.data.updates?.updatedRows ?? rows.length,
+      addedRows: appended,
+      updatedRows: updated,
+      totalSynced: appended + updated,
+      syncedAt,
+      syncedIds: leads.map((l) => l.id),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to sync with Google Sheets';
