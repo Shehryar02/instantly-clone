@@ -135,6 +135,14 @@ export const TABLE_DEFINITIONS = {
       { key: 'created_at', header: 'created_at', type: 'string' },
     ],
   },
+  worker_state: {
+    tabName: 'worker_state',
+    columns: [
+      { key: 'id', header: 'id', type: 'string' },
+      { key: 'updated_at', header: 'updated_at', type: 'string' },
+      { key: 'payload_json', header: 'payload_json', type: 'json', default: {} },
+    ],
+  },
   send_log: {
     tabName: 'send_log',
     columns: [

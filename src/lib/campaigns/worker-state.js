@@ -7,10 +7,11 @@ const memoryClaims = new WeakMap();
 const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
 async function stateDirectory() {
-  if (process.env.NODE_ENV === 'production' && !process.env.WORKER_STATE_DIR) {
+  if (process.env.NODE_ENV === 'production' && !process.env.WORKER_STATE_DIR && !process.env.VERCEL) {
     throw new Error('WORKER_STATE_DIR must point to persistent shared storage before running workers in production.');
   }
-  const dir = path.resolve(/* turbopackIgnore: true */ process.env.WORKER_STATE_DIR || '.runtime');
+  const fallback = process.env.VERCEL ? '/tmp/outreachflow-worker' : '.runtime';
+  const dir = path.resolve(/* turbopackIgnore: true */ process.env.WORKER_STATE_DIR || fallback);
   await fs.mkdir(dir, { recursive: true });
   return dir;
 }
@@ -61,6 +62,23 @@ async function lockIsStale(file) {
   }
 }
 
+async function writeSharedHeartbeat(current) {
+  const { getSharedRepository } = await import('../sheets/repository.js');
+  const repo = getSharedRepository();
+  await repo.upsertRows('worker_state', [{
+    id: 'heartbeat',
+    updated_at: current.updated_at,
+    payload_json: current,
+  }]);
+}
+
+async function readSharedHeartbeat() {
+  const { getSharedRepository } = await import('../sheets/repository.js');
+  const rows = await getSharedRepository().getAll('worker_state');
+  const row = rows.find((item) => item.id === 'heartbeat');
+  return row?.payload_json && typeof row.payload_json === 'object' ? row.payload_json : null;
+}
+
 export async function writeHeartbeat(section, stats = {}, error = '') {
   try {
     const file = path.join(await stateDirectory(), HEARTBEAT_FILE);
@@ -71,12 +89,21 @@ export async function writeHeartbeat(section, stats = {}, error = '') {
     current.last_error = error || '';
     current[section] = { at, ...stats, error: error || '' };
     await fs.writeFile(file, JSON.stringify(current));
+    if (process.env.VERCEL) await writeSharedHeartbeat(current);
   } catch {
     // A heartbeat failure must not stop sending.
   }
 }
 
 export async function readHeartbeat() {
+  if (process.env.VERCEL) {
+    try {
+      const shared = await readSharedHeartbeat();
+      if (shared) return shared;
+    } catch {
+      // Fall through to the local file when the sheet is unavailable.
+    }
+  }
   try {
     const file = path.join(await stateDirectory(), HEARTBEAT_FILE);
     return JSON.parse(await fs.readFile(file, 'utf8'));

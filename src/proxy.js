@@ -9,10 +9,11 @@ const PUBLIC_PATHS = new Set([
   '/api/unsubscribe',
   '/api/workers/scheduler',
   '/api/workers/inbox-poll',
+  '/api/workers/tick',
 ]);
 
 function isCronPath(pathname) {
-  return pathname === '/api/workers/scheduler' || pathname === '/api/workers/inbox-poll';
+  return pathname === '/api/workers/scheduler' || pathname === '/api/workers/inbox-poll' || pathname === '/api/workers/tick';
 }
 
 export function proxy(request) {
