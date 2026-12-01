@@ -1,8 +1,26 @@
+import { withWorkerLock } from './worker-state.js';
 import crypto from 'node:crypto';
 import { getSharedRepository } from '../sheets/repository.js';
+import { renderEmailTemplate } from '../template/renderer.js';
 
 const ACTIVE_CAMPAIGN_STATUSES = new Set(['running', 'scheduled']);
 const ACTIVE_LEAD_STATUSES = new Set(['pending', 'in_progress']);
+
+function validateSettings(input) {
+  for (const key of ['daily_limit', 'per_inbox_daily_cap', 'min_delay_sec', 'max_delay_sec', 'bounce_threshold_pct']) {
+    if (input[key] !== undefined && (!Number.isFinite(Number(input[key])) || Number(input[key]) < 0)) throw new Error(`${key} must be a non-negative number`);
+  }
+  if (Number(input.max_delay_sec) < Number(input.min_delay_sec)) throw new Error('Maximum delay must be at least the minimum delay');
+  if (input.timezone) new Intl.DateTimeFormat('en', { timeZone: input.timezone }).format(new Date());
+  if (input.window_start && input.window_end && input.window_start >= input.window_end) throw new Error('Sending window end must be after its start');
+  if (input.sending_days && !input.sending_days.length) throw new Error('Select at least one sending day');
+  if (Array.isArray(input.steps)) {
+    input.steps.forEach((step, index) => {
+      if (Number(step.step_number ?? index + 1) !== index + 1) throw new Error('Email steps must be numbered consecutively');
+      if (index && (Number(step.delay_days_min ?? step.delay_days ?? 2) < 0 || Number(step.delay_days_max ?? step.delay_days ?? 3) < Number(step.delay_days_min ?? step.delay_days ?? 2))) throw new Error('Follow-up delay range is invalid');
+    });
+  }
+}
 
 export function parseLeadNames(lead) {
   const full = String(lead.name || '').trim();
@@ -13,14 +31,15 @@ export function parseLeadNames(lead) {
   };
 }
 
-export async function createCampaign(input, repo = getSharedRepository()) {
+async function createCampaignUnlocked(input, repo = getSharedRepository()) {
+  validateSettings(input);
   const now = new Date().toISOString();
   const campaignId = crypto.randomUUID();
 
   const campaign = {
     id: campaignId,
     name: String(input.name || 'Untitled Campaign').trim(),
-    status: input.status || 'draft',
+    status: 'draft',
     lead_filter_json: input.lead_filter || {},
     inbox_ids_json: Array.isArray(input.inbox_ids) ? input.inbox_ids : [],
     per_inbox_daily_cap: Number(input.per_inbox_daily_cap ?? 30),
@@ -57,6 +76,8 @@ export async function createCampaign(input, repo = getSharedRepository()) {
       step_number: stepNumber,
       delay_days_min: stepNumber === 1 ? 0 : Number(s.delay_days_min ?? s.delay_days ?? 2),
       delay_days_max: stepNumber === 1 ? 0 : Number(s.delay_days_max ?? s.delay_days ?? 3),
+      delay_hours_min: stepNumber === 1 ? 0 : Number(s.delay_hours_min ?? 0),
+      delay_hours_max: stepNumber === 1 ? 0 : Number(s.delay_hours_max ?? s.delay_hours_min ?? 0),
       subject: stepNumber === 1 ? String(s.subject || '').trim() : '',
       body: String(s.body || ''),
       variants_json: Array.isArray(s.variants) ? s.variants : [],
@@ -74,13 +95,14 @@ export async function createCampaign(input, repo = getSharedRepository()) {
   return { campaign, steps };
 }
 
-export async function updateCampaign(campaignId, patch, repo = getSharedRepository()) {
+async function updateCampaignUnlocked(campaignId, patch, repo = getSharedRepository()) {
   const { campaigns, campaign_steps } = await repo.loadTables(['campaigns', 'campaign_steps']);
   const existing = campaigns.find((c) => c.id === campaignId);
   if (!existing) {
     throw new Error(`Campaign not found: ${campaignId}`);
   }
 
+  validateSettings({ ...existing, ...patch });
   const now = new Date().toISOString();
   const updatedCampaign = {
     ...existing,
@@ -125,6 +147,9 @@ export async function updateCampaign(campaignId, patch, repo = getSharedReposito
     updated_at: now,
   };
 
+  if (Array.isArray(patch.steps) && ['running', 'scheduled'].includes(existing.status)) {
+    throw new Error('Pause the campaign before editing its email sequence.');
+  }
   const stepUpserts = [];
   if (Array.isArray(patch.steps)) {
     const existingByStepNum = new Map(
@@ -143,6 +168,8 @@ export async function updateCampaign(campaignId, patch, repo = getSharedReposito
         step_number: stepNumber,
         delay_days_min: stepNumber === 1 ? 0 : Number(s.delay_days_min ?? s.delay_days ?? 2),
         delay_days_max: stepNumber === 1 ? 0 : Number(s.delay_days_max ?? s.delay_days ?? 3),
+        delay_hours_min: stepNumber === 1 ? 0 : Number(s.delay_hours_min ?? prev?.delay_hours_min ?? 0),
+        delay_hours_max: stepNumber === 1 ? 0 : Number(s.delay_hours_max ?? s.delay_hours_min ?? prev?.delay_hours_max ?? 0),
         subject: stepNumber === 1 ? String(s.subject || '').trim() : '',
         body: String(s.body || ''),
         variants_json: Array.isArray(s.variants) ? s.variants : prev?.variants_json || [],
@@ -158,6 +185,10 @@ export async function updateCampaign(campaignId, patch, repo = getSharedReposito
     },
   });
 
+  if (Array.isArray(patch.steps)) {
+    const keepIds = new Set(stepUpserts.map((step) => step.id));
+    await repo.deleteWhere('campaign_steps', (step) => step.campaign_id === campaignId && !keepIds.has(step.id));
+  }
   return { campaign: updatedCampaign, updatedSteps: stepUpserts };
 }
 
@@ -167,10 +198,12 @@ export async function updateCampaign(campaignId, patch, repo = getSharedReposito
  * - Global suppression list check
  * - Cross-campaign active deduplication
  */
-export async function assignLeadsToCampaign(
+async function assignLeadsToCampaignUnlocked(
   campaignId,
   targeting = {},
-  repo = getSharedRepository()
+  repo = getSharedRepository(),
+  clock = new Date(),
+  options = {}
 ) {
   const { campaigns, leads, campaign_leads, suppression_list } = await repo.loadTables([
     'campaigns',
@@ -179,7 +212,9 @@ export async function assignLeadsToCampaign(
     'suppression_list',
   ]);
 
-  const campaign = campaigns.find((c) => c.id === campaignId);
+  const campaign = campaigns.find((c) => c.id === campaignId) || (options.allowMissingCampaign
+    ? { id: campaignId || '', lead_filter_json: {}, status: 'draft' }
+    : null);
   if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
 
   const filter = {
@@ -219,13 +254,24 @@ export async function assignLeadsToCampaign(
     }
   }
 
-  const now = new Date().toISOString();
+  const now = clock.toISOString();
   const toInsert = [];
   const skipped = {
     already_in_campaign: 0,
     active_in_other_campaign: 0,
     suppressed: 0,
     unverified_or_invalid: 0,
+  };
+  const skippedLeads = [];
+  const noteSkip = (reason, lead) => {
+    skipped[reason] += 1;
+    if (skippedLeads.length < 25) {
+      skippedLeads.push({
+        email: String(lead.email || '').trim().toLowerCase(),
+        name: lead.name || '',
+        reason,
+      });
+    }
   };
 
   for (const lead of leads) {
@@ -239,23 +285,23 @@ export async function assignLeadsToCampaign(
     }
 
     if (alreadyInThisCampaignLeadIds.has(lead.id)) {
-      skipped.already_in_campaign += 1;
+      noteSkip('already_in_campaign', lead);
       continue;
     }
 
     const email = String(lead.email || '').trim().toLowerCase();
     if (!email || !allowedVerifications.has(String(lead.verification || '').toLowerCase())) {
-      skipped.unverified_or_invalid += 1;
+      noteSkip('unverified_or_invalid', lead);
       continue;
     }
 
     if (suppressedEmails.has(email)) {
-      skipped.suppressed += 1;
+      noteSkip('suppressed', lead);
       continue;
     }
 
     if (activeElsewhereLeadIds.has(lead.id)) {
-      skipped.active_in_other_campaign += 1;
+      noteSkip('active_in_other_campaign', lead);
       continue;
     }
 
@@ -279,22 +325,27 @@ export async function assignLeadsToCampaign(
     });
   }
 
-  if (toInsert.length > 0) {
+  if (toInsert.length > 0 && !options.dryRun) {
     await repo.appendRows('campaign_leads', toInsert);
   }
 
+  const skippedTotal = Object.values(skipped).reduce((sum, count) => sum + count, 0);
   return {
     added: toInsert.length,
     skipped,
+    skipped_leads: skippedLeads,
+    skipped_total: skippedTotal,
+    dry_run: Boolean(options.dryRun),
   };
 }
 
-export async function launchCampaign(campaignId, options = {}, repo = getSharedRepository()) {
-  const { campaigns, campaign_steps, campaign_leads, inboxes } = await repo.loadTables([
+async function launchCampaignUnlocked(campaignId, options = {}, repo = getSharedRepository()) {
+  const { campaigns, campaign_steps, campaign_leads, inboxes, leads } = await repo.loadTables([
     'campaigns',
     'campaign_steps',
     'campaign_leads',
     'inboxes',
+    'leads',
   ]);
 
   const campaign = campaigns.find((c) => c.id === campaignId);
@@ -310,6 +361,9 @@ export async function launchCampaign(campaignId, options = {}, repo = getSharedR
   if (!steps[0].subject || !steps[0].body) {
     throw new Error('Step 1 must have a subject and body before launch.');
   }
+  if (steps.some((step, index) => Number(step.step_number) !== index + 1 || !step.body?.trim())) throw new Error('Every sequence step needs a body and consecutive step number.');
+  validateSettings({ ...campaign, sending_days: campaign.sending_days_json });
+  if (!campaign_leads.some((lead) => lead.campaign_id === campaignId && ['pending', 'in_progress'].includes(lead.status))) throw new Error('Enroll at least one eligible lead before launch.');
   if (!campaign.physical_address) {
     throw new Error('Compliance physical_address is required before launch.');
   }
@@ -321,24 +375,63 @@ export async function launchCampaign(campaignId, options = {}, repo = getSharedR
     throw new Error('Campaign must have at least one active inbox before launch.');
   }
 
+  const leadById = new Map(leads.map((lead) => [lead.id, lead]));
+  const activeEnrollments = campaign_leads.filter((row) => row.campaign_id === campaignId && ['pending', 'in_progress'].includes(row.status));
+  const problems = [];
+  for (const enrollment of activeEnrollments) {
+    const lead = leadById.get(enrollment.lead_id);
+    if (!lead) {
+      problems.push({ leadId: enrollment.lead_id, email: '', variable: 'lead' });
+      continue;
+    }
+    for (const step of steps) {
+      const rendered = renderEmailTemplate({
+        previewMode: true,
+        subjectTemplate: step.subject,
+        bodyTemplate: step.body,
+        lead,
+        campaign,
+        isFollowUp: Number(step.step_number) > 1,
+        step1Subject: steps[0]?.subject || '',
+      });
+      for (const variable of rendered.missingVariables || []) {
+        problems.push({ leadId: lead.id, email: lead.email || '', variable });
+      }
+    }
+  }
+  const problemLeadIds = new Set(problems.map((problem) => problem.leadId));
+  if (problems.length && !options.skip_problem_leads) {
+    const error = new Error(`Missing variables: ${problems.slice(0, 8).map((problem) => `${problem.email || problem.leadId} (${problem.variable})`).join(', ')}`);
+    error.code = 'preflight';
+    error.fields = problems;
+    throw error;
+  }
+
   const now = new Date().toISOString();
-  const nextStatus = options.scheduled_at ? 'scheduled' : 'running';
+  const scheduledDate = options.scheduled_at ? new Date(options.scheduled_at) : null;
+  if (scheduledDate && !Number.isFinite(scheduledDate.getTime())) throw new Error('Invalid scheduled start date');
+  const nextStatus = scheduledDate && scheduledDate.getTime() > Date.now() ? 'scheduled' : 'running';
 
   const updatedCampaign = {
     ...campaign,
     status: nextStatus,
+    scheduled_at: scheduledDate?.toISOString() || '',
     pause_reason: '',
     updated_at: now,
   };
 
-  // Ensure pending leads have a next_send_at
   const leadUpdates = [];
   const startAt = options.scheduled_at || now;
   for (const cl of campaign_leads) {
-    if (cl.campaign_id === campaignId && cl.status === 'pending' && !cl.next_send_at) {
-      leadUpdates.push({ ...cl, next_send_at: startAt, updated_at: now });
+    if (cl.campaign_id !== campaignId || cl.status !== 'pending') continue;
+    if (problemLeadIds.has(cl.lead_id)) {
+      leadUpdates.push({ ...cl, status: 'skipped', skip_reason: 'missing_variable', next_send_at: '', updated_at: now });
+      continue;
     }
+    leadUpdates.push({ ...cl, next_send_at: startAt, updated_at: now });
   }
+  const remaining = activeEnrollments.filter((row) => !problemLeadIds.has(row.lead_id));
+  if (remaining.length === 0) throw new Error('Enroll at least one eligible lead before launch.');
 
   await repo.flushBatch({
     upserts: {
@@ -350,7 +443,7 @@ export async function launchCampaign(campaignId, options = {}, repo = getSharedR
   return updatedCampaign;
 }
 
-export async function pauseCampaign(
+async function pauseCampaignUnlocked(
   campaignId,
   reason = 'Paused by user',
   repo = getSharedRepository()
@@ -371,7 +464,7 @@ export async function pauseCampaign(
   return updated;
 }
 
-export async function resumeCampaign(campaignId, repo = getSharedRepository()) {
+async function resumeCampaignUnlocked(campaignId, repo = getSharedRepository()) {
   const campaigns = await repo.getAll('campaigns');
   const campaign = campaigns.find((c) => c.id === campaignId);
   if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
@@ -383,6 +476,7 @@ export async function resumeCampaign(campaignId, repo = getSharedRepository()) {
   const updated = {
     ...campaign,
     status: 'running',
+    scheduled_at: '',
     pause_reason: '',
     updated_at: new Date().toISOString(),
   };
@@ -391,12 +485,112 @@ export async function resumeCampaign(campaignId, repo = getSharedRepository()) {
   return updated;
 }
 
-export async function deleteCampaign(campaignId, repo = getSharedRepository()) {
+async function deleteCampaignUnlocked(campaignId, repo = getSharedRepository()) {
   const { deleted } = await repo.deleteWhere('campaigns', (c) => c.id === campaignId);
   if (deleted === 0) {
     throw new Error(`Campaign not found: ${campaignId}`);
   }
   await repo.deleteWhere('campaign_steps', (s) => s.campaign_id === campaignId);
   await repo.deleteWhere('campaign_leads', (cl) => cl.campaign_id === campaignId);
+  await repo.deleteWhere('send_log', (row) => row.campaign_id === campaignId);
   return { deleted: true, id: campaignId };
+}
+
+async function stopCampaignUnlocked(campaignId, repo = getSharedRepository()) {
+  const { campaigns, campaign_leads } = await repo.loadTables(['campaigns', 'campaign_leads']);
+  const campaign = campaigns.find((c) => c.id === campaignId);
+  if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+  const now = new Date().toISOString();
+  const updated = {
+    ...campaign,
+    status: 'stopped',
+    pause_reason: 'Stopped by user',
+    updated_at: now,
+  };
+  const leadUpdates = campaign_leads
+    .filter((cl) => cl.campaign_id === campaignId && ['pending', 'in_progress'].includes(cl.status))
+    .map((cl) => ({ ...cl, status: 'stopped', next_send_at: '', updated_at: now }));
+  await repo.flushBatch({
+    upserts: {
+      campaigns: [updated],
+      ...(leadUpdates.length ? { campaign_leads: leadUpdates } : {}),
+    },
+  });
+  return updated;
+}
+
+export async function createCampaign(...args) {
+  const repo = args[1] || getSharedRepository();
+  args[1] = repo;
+  const result = await withWorkerLock(repo, () => createCampaignUnlocked(...args));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
+}
+
+export async function updateCampaign(...args) {
+  const repo = args[2] || getSharedRepository();
+  args[2] = repo;
+  const result = await withWorkerLock(repo, () => updateCampaignUnlocked(...args));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
+}
+
+export async function assignLeadsToCampaign(...args) {
+  const repo = args[2] || getSharedRepository();
+  args[2] = repo;
+  const result = await withWorkerLock(repo, () => assignLeadsToCampaignUnlocked(...args));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
+}
+
+export async function previewLeadAssignment(campaignId, targeting = {}, repo = getSharedRepository()) {
+  const result = await withWorkerLock(repo, () => assignLeadsToCampaignUnlocked(
+    campaignId,
+    targeting,
+    repo,
+    new Date(),
+    { dryRun: true, allowMissingCampaign: !campaignId },
+  ));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
+}
+
+export async function launchCampaign(...args) {
+  const repo = args[2] || getSharedRepository();
+  args[2] = repo;
+  const result = await withWorkerLock(repo, () => launchCampaignUnlocked(...args));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
+}
+
+export async function pauseCampaign(...args) {
+  const repo = args[2] || getSharedRepository();
+  args[2] = repo;
+  const result = await withWorkerLock(repo, () => pauseCampaignUnlocked(...args));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
+}
+
+export async function resumeCampaign(...args) {
+  const repo = args[1] || getSharedRepository();
+  args[1] = repo;
+  const result = await withWorkerLock(repo, () => resumeCampaignUnlocked(...args));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
+}
+
+export async function deleteCampaign(...args) {
+  const repo = args[1] || getSharedRepository();
+  args[1] = repo;
+  const result = await withWorkerLock(repo, () => deleteCampaignUnlocked(...args));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
+}
+
+export async function stopCampaign(...args) {
+  const repo = args[1] || getSharedRepository();
+  args[1] = repo;
+  const result = await withWorkerLock(repo, () => stopCampaignUnlocked(...args));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
 }

@@ -1,11 +1,13 @@
 import { NextResponse } from 'next/server';
+import { apiFailure, readJson } from '@/lib/api/http';
+import { previewSchema } from '@/lib/api/schemas';
 import { getSharedRepository } from '@/lib/sheets/repository';
 import { renderEmailTemplate } from '@/lib/template/renderer';
 
 export async function POST(req, { params }) {
   try {
     const { id } = await params;
-    const body = await req.json().catch(() => ({}));
+    const body = previewSchema.parse(await readJson(req));
     const stepNumber = Number(body.step_number ?? 1);
     const repo = getSharedRepository();
 
@@ -16,18 +18,14 @@ export async function POST(req, { params }) {
     ]);
 
     const campaign = campaigns.find((c) => c.id === id);
-    if (!campaign) {
-      return NextResponse.json({ error: 'Campaign not found' }, { status: 404 });
-    }
+    if (!campaign) return apiFailure(new Error('Campaign not found'));
 
     const steps = campaign_steps
       .filter((s) => s.campaign_id === id)
       .sort((a, b) => a.step_number - b.step_number);
 
     const step = steps.find((s) => Number(s.step_number) === stepNumber);
-    if (!step) {
-      return NextResponse.json({ error: `Step ${stepNumber} not found` }, { status: 404 });
-    }
+    if (!step) return apiFailure(new Error(`Step ${stepNumber} not found`));
 
     const sampleLead =
       body.sample_lead ||
@@ -74,9 +72,6 @@ export async function POST(req, { params }) {
       step_number: stepNumber,
     });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Preview failed' },
-      { status: 400 }
-    );
+    return apiFailure(error, 'Preview failed');
   }
 }

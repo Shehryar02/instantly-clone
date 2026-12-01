@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server';
+import { apiFailure, readJson } from '@/lib/api/http';
+import { assignSchema } from '@/lib/api/schemas';
 import { assignLeadsToCampaign } from '@/lib/campaigns/service';
 import { getSharedRepository } from '@/lib/sheets/repository';
 
@@ -33,23 +35,17 @@ export async function GET(_req, { params }) {
 
     return NextResponse.json({ campaign_leads: enriched });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to load campaign leads' },
-      { status: 500 }
-    );
+    return apiFailure(error, 'Failed to load campaign leads');
   }
 }
 
 export async function POST(req, { params }) {
   try {
     const { id } = await params;
-    const body = await req.json().catch(() => ({}));
+    const body = assignSchema.parse(await readJson(req));
     const result = await assignLeadsToCampaign(id, body);
     return NextResponse.json(result);
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to assign leads' },
-      { status: 400 }
-    );
+    return apiFailure(error, 'Failed to assign leads');
   }
 }

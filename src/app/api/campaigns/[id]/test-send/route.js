@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server';
+import { apiError, apiFailure, readJson } from '@/lib/api/http';
+import { testSendSchema } from '@/lib/api/schemas';
 import { getSharedRepository } from '@/lib/sheets/repository';
 import { renderEmailTemplate } from '@/lib/template/renderer';
 import { sendWithRetry } from '@/lib/email/transport';
@@ -6,14 +8,9 @@ import { sendWithRetry } from '@/lib/email/transport';
 export async function POST(req, { params }) {
   try {
     const { id } = await params;
-    const body = await req.json();
-    const toEmail = String(body.to_email || '').trim().toLowerCase();
+    const body = testSendSchema.parse(await readJson(req));
+    const toEmail = body.to_email.trim().toLowerCase();
     const stepNumber = Number(body.step_number ?? 1);
-
-    if (!toEmail) {
-      return NextResponse.json({ error: 'to_email is required' }, { status: 400 });
-    }
-
     const repo = getSharedRepository();
     const { campaigns, campaign_steps, leads, inboxes } = await repo.loadTables([
       'campaigns',
@@ -23,25 +20,19 @@ export async function POST(req, { params }) {
     ]);
 
     const campaign = campaigns.find((c) => c.id === id);
-    if (!campaign) {
-      return NextResponse.json({ error: 'Campaign not found' }, { status: 404 });
-    }
+    if (!campaign) return apiFailure(new Error('Campaign not found'));
 
     const step = campaign_steps.find(
       (s) => s.campaign_id === id && Number(s.step_number) === stepNumber
     );
-    if (!step) {
-      return NextResponse.json({ error: `Step ${stepNumber} not found` }, { status: 404 });
-    }
+    if (!step) return apiFailure(new Error(`Step ${stepNumber} not found`));
 
     const inbox =
-      (body.inbox_id ? inboxes.find((i) => i.id === body.inbox_id) : null) ||
+      (body.inbox_id ? inboxes.find((i) => i.id === body.inbox_id && i.status === 'active') : null) ||
       inboxes.find((i) => (campaign.inbox_ids_json || []).includes(i.id) && i.status === 'active') ||
       inboxes.find((i) => i.status === 'active');
 
-    if (!inbox) {
-      return NextResponse.json({ error: 'No active inbox available for test send' }, { status: 400 });
-    }
+    if (!inbox) return apiError('bad_request', 'No active inbox available for test send', 400);
 
     const sampleLead =
       body.sample_lead ||
@@ -62,7 +53,11 @@ export async function POST(req, { params }) {
       ...(body.physical_address !== undefined ? { physical_address: body.physical_address } : {}),
     };
 
+    const firstStep = campaign_steps.find((s) => s.campaign_id === id && Number(s.step_number) === 1);
+    const firstRendered = renderEmailTemplate({ subjectTemplate: body.first_subject ?? firstStep?.subject ?? '', bodyTemplate: '', lead: sampleLead, campaign: effectiveCampaign, baseUrl: new URL(req.url).origin });
     const rendered = renderEmailTemplate({
+      isFollowUp: stepNumber > 1,
+      step1Subject: firstRendered.subject,
       subjectTemplate: body.subject ?? step.subject,
       bodyTemplate: body.body ?? step.body,
       lead: sampleLead,
@@ -71,10 +66,7 @@ export async function POST(req, { params }) {
     });
 
     if (!rendered.ok) {
-      return NextResponse.json(
-        { error: 'Missing required template variables', missingVariables: rendered.missingVariables },
-        { status: 422 }
-      );
+      return apiError('validation', 'Missing required template variables', 422, rendered.missingVariables);
     }
 
     const sendRes = await sendWithRetry({
@@ -86,9 +78,7 @@ export async function POST(req, { params }) {
       unsubscribeUrl: rendered.unsubscribeUrl,
     });
 
-    if (!sendRes.ok) {
-      return NextResponse.json({ error: sendRes.error }, { status: 502 });
-    }
+    if (!sendRes.ok) return apiError('send_failed', sendRes.error, 502);
 
     return NextResponse.json({
       success: true,
@@ -98,9 +88,6 @@ export async function POST(req, { params }) {
       thread_id: sendRes.threadId,
     });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Test send failed' },
-      { status: 500 }
-    );
+    return apiFailure(error, 'Test send failed');
   }
 }

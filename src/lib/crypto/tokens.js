@@ -1,12 +1,8 @@
 import crypto from 'node:crypto';
+import { getEnv } from '../env.js';
 
 function getSecret() {
-  return (
-    process.env.UNSUBSCRIBE_SECRET ||
-    process.env.CRON_SECRET ||
-    process.env.GOOGLE_PRIVATE_KEY ||
-    'dev-insecure-unsubscribe-secret-change-me'
-  );
+  return getEnv().UNSUBSCRIBE_SECRET;
 }
 
 export function signUnsubscribeToken(payload) {
@@ -16,18 +12,21 @@ export function signUnsubscribeToken(payload) {
 }
 
 export function verifyUnsubscribeToken(token) {
-  if (!token || typeof token !== 'string' || !token.includes('.')) {
-    return null;
-  }
-  const [data, sig] = token.split('.');
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const dot = token.indexOf('.');
+  const data = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
   if (!data || !sig) return null;
 
-  const expected = crypto.createHmac('sha256', getSecret()).update(data).digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expected);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+  let expected;
+  try {
+    expected = crypto.createHmac('sha256', getSecret()).update(data).digest('base64url');
+  } catch {
     return null;
   }
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
 
   try {
     return JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));

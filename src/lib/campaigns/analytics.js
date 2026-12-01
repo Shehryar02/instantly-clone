@@ -1,6 +1,11 @@
-export function computeCampaignAnalytics(campaignId, { campaignLeads = [], sendLogs = [], inboxes = [] }) {
+export function computeCampaignAnalytics(campaignId, { campaignLeads = [], sendLogs = [], inboxes = [], from = '', to = '' } = {}) {
   const leads = campaignLeads.filter((cl) => cl.campaign_id === campaignId);
-  const logs = sendLogs.filter((l) => l.campaign_id === campaignId);
+  const logs = sendLogs.filter((l) => {
+    if (l.campaign_id !== campaignId) return false;
+    if (from && String(l.created_at || '') < from) return false;
+    if (to && String(l.created_at || '') > to) return false;
+    return true;
+  });
   const inboxEmailById = new Map(inboxes.map((i) => [i.id, i.email]));
 
   let sent = 0;

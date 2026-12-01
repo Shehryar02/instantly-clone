@@ -1,10 +1,15 @@
 import { NextResponse } from 'next/server';
+import { apiFailure, readJson } from '@/lib/api/http';
+import { campaignWriteSchema } from '@/lib/api/schemas';
 import { getSharedRepository } from '@/lib/sheets/repository';
 import { createCampaign } from '@/lib/campaigns/service';
 import { computeCampaignAnalytics } from '@/lib/campaigns/analytics';
 
-export async function GET() {
+export async function GET(req) {
   try {
+    const url = new URL(req.url);
+    const from = url.searchParams.get('from') || '';
+    const to = url.searchParams.get('to') || '';
     const repo = getSharedRepository();
     const { campaigns, campaign_leads, send_log, inboxes } = await repo.loadTables([
       'campaigns',
@@ -19,27 +24,23 @@ export async function GET() {
         campaignLeads: campaign_leads,
         sendLogs: send_log,
         inboxes,
+        from,
+        to,
       }),
     }));
 
     return NextResponse.json({ campaigns: enriched });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to load campaigns' },
-      { status: 500 }
-    );
+    return apiFailure(error, 'Failed to load campaigns');
   }
 }
 
 export async function POST(req) {
   try {
-    const body = await req.json();
+    const body = campaignWriteSchema.parse(await readJson(req));
     const result = await createCampaign(body);
     return NextResponse.json(result, { status: 201 });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to create campaign' },
-      { status: 400 }
-    );
+    return apiFailure(error, 'Failed to create campaign');
   }
 }

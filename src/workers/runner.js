@@ -1,5 +1,7 @@
+import { getEnv } from '../lib/env.js';
 import { runSchedulerTick } from '../lib/campaigns/scheduler.js';
 import { runReplyBounceWorker } from '../lib/campaigns/reply-worker.js';
+import { writeHeartbeat } from '../lib/campaigns/worker-state.js';
 
 const SCHEDULER_INTERVAL_MS = 60_000;
 const POLL_EVERY_N_TICKS = 2;
@@ -18,8 +20,10 @@ async function loop() {
     try {
       const stats = await runSchedulerTick();
       console.log(`[scheduler] ${new Date().toISOString()}`, JSON.stringify(stats));
+      await writeHeartbeat('scheduler', stats || {});
     } catch (err) {
       console.error('[scheduler] error:', err);
+      await writeHeartbeat('scheduler', {}, err instanceof Error ? err.message : 'Scheduler failed');
     } finally {
       schedulerBusy = false;
     }
@@ -30,14 +34,17 @@ async function loop() {
     try {
       const pollStats = await runReplyBounceWorker();
       console.log(`[inbox-poll] ${new Date().toISOString()}`, JSON.stringify(pollStats));
+      await writeHeartbeat('inbox_poll', pollStats || {});
     } catch (err) {
       console.error('[inbox-poll] error:', err);
+      await writeHeartbeat('inbox_poll', {}, err instanceof Error ? err.message : 'Inbox poll failed');
     } finally {
       pollBusy = false;
     }
   }
 }
 
+getEnv();
 console.log('OutreachFlow workers started (scheduler every 60s, inbox poll every 120s)...');
 loop();
 const timer = setInterval(loop, SCHEDULER_INTERVAL_MS);

@@ -115,3 +115,18 @@ test('renderEmailTemplate formats follow-up subject using Re: <step1Subject>', (
   assert.equal(res.ok, true);
   assert.equal(res.subject, 'Re: Quick question for Acme');
 });
+test('draft preview renders without requiring a production signing secret', () => {
+  const previousMode = process.env.NODE_ENV;
+  const previousSecret = process.env.UNSUBSCRIBE_SECRET;
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.UNSUBSCRIBE_SECRET;
+    const result = renderEmailTemplate({ previewMode: true, subjectTemplate: 'Hi {{first_name|there}}', bodyTemplate: 'Hello', lead: {}, campaign: {} });
+    assert.equal(result.ok, true);
+    assert.equal(result.subject, 'Hi there');
+    assert.match(result.unsubscribeUrl, /preview=1$/);
+  } finally {
+    if (previousMode === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previousMode;
+    if (previousSecret === undefined) delete process.env.UNSUBSCRIBE_SECRET; else process.env.UNSUBSCRIBE_SECRET = previousSecret;
+  }
+});

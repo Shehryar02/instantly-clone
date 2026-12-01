@@ -1,7 +1,8 @@
+import { withWorkerLock, claimDelivery } from './worker-state.js';
 import crypto from 'node:crypto';
 import { getSharedRepository } from '../sheets/repository.js';
 import { renderEmailTemplate } from '../template/renderer.js';
-import { sendWithRetry } from '../email/transport.js';
+import { findThreadReply, sendWithRetry } from '../email/transport.js';
 
 const ACTIVE_LEAD_STATUSES = new Set(['pending', 'in_progress']);
 const TERMINAL_LEAD_STATUSES = new Set([
@@ -55,6 +56,7 @@ export function getZonedClock(date, timeZone = 'UTC') {
   return {
     weekday: map.weekday, // Mon, Tue, Wed, Thu, Fri, Sat, Sun
     timeMinutes: hour * 60 + minute,
+    hour,
     dateKey: `${map.year}-${map.month}-${map.day}`,
   };
 }
@@ -113,10 +115,31 @@ export function getEffectiveInboxCap(inbox, campaign, now) {
 }
 
 function getNormalizedInboxSentToday(inbox, todayDateKey) {
-  if (inbox.sent_today_date !== todayDateKey) {
-    return 0;
-  }
+  if (inbox.sent_today_date !== todayDateKey) return 0;
   return Number(inbox.sent_today || 0);
+}
+
+export function inboxDayKey(inbox, now) {
+  return getZonedClock(now, inbox?.timezone || 'UTC').dateKey;
+}
+
+export function inboxHourKey(inbox, now) {
+  const clock = getZonedClock(now, inbox?.timezone || 'UTC');
+  return `${clock.dateKey}T${String(clock.hour).padStart(2, '0')}`;
+}
+
+export function sentThisHour(inbox, now) {
+  if (inbox.sent_hour_key !== inboxHourKey(inbox, now)) return 0;
+  return Number(inbox.sent_this_hour || 0);
+}
+
+function inboxHasCapacity(inbox, campaign, now) {
+  const dayKey = inboxDayKey(inbox, now);
+  const cap = getEffectiveInboxCap(inbox, campaign, now);
+  if (getNormalizedInboxSentToday(inbox, dayKey) >= cap) return false;
+  const hourlyCap = Number(inbox.hourly_cap ?? 10);
+  if (hourlyCap > 0 && sentThisHour(inbox, now) >= hourlyCap) return false;
+  return true;
 }
 
 function pickStepVariant(step, existingVariantId, rng = Math.random) {
@@ -161,19 +184,18 @@ function pickStepVariant(step, existingVariantId, rng = Math.random) {
   };
 }
 
-function selectInboxForStep1(campaign, eligibleInboxes, todayDateKey) {
+function selectInboxForStep1(campaign, eligibleInboxes, now) {
   if (eligibleInboxes.length === 0) return null;
 
   if (campaign.rotation_rule === 'least_used') {
     const sorted = [...eligibleInboxes].sort(
       (a, b) =>
-        getNormalizedInboxSentToday(a, todayDateKey) -
-        getNormalizedInboxSentToday(b, todayDateKey)
+        getNormalizedInboxSentToday(a, inboxDayKey(a, now)) -
+        getNormalizedInboxSentToday(b, inboxDayKey(b, now))
     );
     return sorted[0];
   }
 
-  // Round-robin
   const cursor = Number(campaign.rr_cursor || 0) % eligibleInboxes.length;
   campaign.rr_cursor = (cursor + 1) % eligibleInboxes.length;
   return eligibleInboxes[cursor];
@@ -209,7 +231,7 @@ export function evaluateBounceThreshold(campaign, sendLogs, minSample = 5) {
 /**
  * Runs one scheduler cycle (intended to run every minute).
  */
-export async function runSchedulerTick({
+async function schedulerTick({
   repo = getSharedRepository(),
   now = new Date(),
   sender,
@@ -220,6 +242,7 @@ export async function runSchedulerTick({
   maxLeadErrors = 3,
   minBounceSample = 5,
   baseUrl,
+  replyLookup = findThreadReply,
 } = {}) {
   const tables = await repo.loadTables([
     'campaigns',
@@ -305,6 +328,11 @@ export async function runSchedulerTick({
   };
 
   for (const campaign of campaigns) {
+    if (campaign.status === 'scheduled' && campaign.scheduled_at && new Date(campaign.scheduled_at).getTime() <= nowMs) {
+      campaign.status = 'running';
+      campaign.updated_at = nowIso;
+      dirtyCampaigns.set(campaign.id, campaign);
+    }
     if (campaign.status !== 'running') continue;
 
     // Safety rail: check bounce rate before sending
@@ -322,15 +350,21 @@ export async function runSchedulerTick({
     if (steps.length === 0) continue;
     const maxStepNum = Number(steps[steps.length - 1].step_number);
 
-    const campTodayKey = getZonedClock(now, campaign.timezone || 'UTC').dateKey;
     const campInboxIds = Array.isArray(campaign.inbox_ids_json) ? campaign.inbox_ids_json : [];
 
-    // Reset daily counters for inboxes if date rolled over
     for (const inboxId of campInboxIds) {
       const inbox = inboxMap.get(inboxId);
-      if (inbox && inbox.sent_today_date !== campTodayKey) {
+      if (!inbox) continue;
+      const dayKey = inboxDayKey(inbox, now);
+      if (inbox.sent_today_date !== dayKey) {
         inbox.sent_today = 0;
-        inbox.sent_today_date = campTodayKey;
+        inbox.sent_today_date = dayKey;
+        dirtyInboxes.set(inbox.id, inbox);
+      }
+      const hourKey = inboxHourKey(inbox, now);
+      if (inbox.sent_hour_key !== hourKey) {
+        inbox.sent_this_hour = 0;
+        inbox.sent_hour_key = hourKey;
         dirtyInboxes.set(inbox.id, inbox);
       }
     }
@@ -495,25 +529,15 @@ export async function runSchedulerTick({
       let chosenInbox = null;
       if (nextStepNum > 1 && cl.assigned_inbox_id) {
         const locked = inboxMap.get(cl.assigned_inbox_id);
-        if (locked && locked.status === 'active') {
-          const cap = getEffectiveInboxCap(locked, campaign, now);
-          if (getNormalizedInboxSentToday(locked, campTodayKey) < cap && isInboxOffCooldown(locked.id)) {
-            chosenInbox = locked;
-          }
+        if (locked && locked.status === 'active' && inboxHasCapacity(locked, campaign, now) && isInboxOffCooldown(locked.id)) {
+          chosenInbox = locked;
         }
       } else {
         const availableInboxes = campInboxIds
           .map((id) => inboxMap.get(id))
-          .filter((inbox) => {
-            if (!inbox || inbox.status !== 'active') return false;
-            const cap = getEffectiveInboxCap(inbox, campaign, now);
-            return (
-              getNormalizedInboxSentToday(inbox, campTodayKey) < cap &&
-              isInboxOffCooldown(inbox.id)
-            );
-          });
+          .filter((inbox) => inbox && inbox.status === 'active' && inboxHasCapacity(inbox, campaign, now) && isInboxOffCooldown(inbox.id));
 
-        chosenInbox = selectInboxForStep1(campaign, availableInboxes, campTodayKey);
+        chosenInbox = selectInboxForStep1(campaign, availableInboxes, now);
         if (chosenInbox) dirtyCampaigns.set(campaign.id, campaign);
       }
 
@@ -522,6 +546,45 @@ export async function runSchedulerTick({
         continue;
       }
 
+      if (nextStepNum > 1) {
+        try {
+          const reply = await replyLookup({ inbox: chosenInbox, messageId: cl.message_id, threadId: cl.thread_id });
+          if (reply) {
+            cl.status = 'replied';
+            cl.next_send_at = '';
+            cl.updated_at = nowIso;
+            dirtyCampaignLeads.set(cl.id, cl);
+            newLogs.push({
+              id: crypto.randomUUID(),
+              campaign_id: campaign.id,
+              campaign_lead_id: cl.id,
+              lead_id: lead.id,
+              inbox_id: chosenInbox.id,
+              step_number: nextStepNum,
+              variant_id: variant.variantId,
+              event_type: 'replied',
+              message_id: reply.messageId || '',
+              thread_id: cl.thread_id || '',
+              error_message: 'Reply found before follow-up',
+              created_at: nowIso,
+            });
+            stats.skipped += 1;
+            continue;
+          }
+        } catch {
+          stats.deferred += 1;
+          continue;
+        }
+      }
+
+      const releaseClaim = await claimDelivery(repo, `${campaign.id}:${cl.id}:${nextStepNum}`);
+      if (!releaseClaim) {
+        cl.status = 'paused';
+        cl.last_error = 'An earlier delivery may have succeeded. Verify the Sent folder before retrying this lead.';
+        dirtyCampaignLeads.set(cl.id, cl);
+        stats.deferred += 1;
+        continue;
+      }
       stats.processed += 1;
 
       const sendResult = await sendWithRetry(
@@ -544,6 +607,14 @@ export async function runSchedulerTick({
       );
 
       if (!sendResult.ok) {
+        if (sendResult.uncertain || sendResult.isTransient) {
+          cl.status = 'paused';
+          cl.last_error = sendResult.uncertain
+            ? `Delivery uncertain after checking Sent. ${sendResult.error}`
+            : `Delivery uncertain; check Sent before retrying. ${sendResult.error}`;
+        } else {
+          await releaseClaim();
+        }
         stats.failed += 1;
         chosenInbox.consecutive_errors = Number(chosenInbox.consecutive_errors || 0) + 1;
 
@@ -587,8 +658,12 @@ export async function runSchedulerTick({
       stats.sent += 1;
       lastInboxSentMs.set(chosenInbox.id, nowMs);
       chosenInbox.consecutive_errors = 0;
-      chosenInbox.sent_today = getNormalizedInboxSentToday(chosenInbox, campTodayKey) + 1;
-      chosenInbox.sent_today_date = campTodayKey;
+      const dayKey = inboxDayKey(chosenInbox, now);
+      const hourKey = inboxHourKey(chosenInbox, now);
+      chosenInbox.sent_today = getNormalizedInboxSentToday(chosenInbox, dayKey) + 1;
+      chosenInbox.sent_today_date = dayKey;
+      chosenInbox.sent_this_hour = (chosenInbox.sent_hour_key === hourKey ? Number(chosenInbox.sent_this_hour || 0) : 0) + 1;
+      chosenInbox.sent_hour_key = hourKey;
       dirtyInboxes.set(chosenInbox.id, chosenInbox);
 
       campaignSentToday.set(campaign.id, dailyCount + 1);
@@ -611,12 +686,16 @@ export async function runSchedulerTick({
         cl.next_send_at = '';
       } else {
         const upcomingStep = steps.find((s) => Number(s.step_number) === nextStepNum + 1);
-        const delayDays = upcomingStep
-          ? randomBetween(upcomingStep.delay_days_min, upcomingStep.delay_days_max, rng)
-          : 2;
-        const jitterMs = Math.floor(rng() * 15 * 60 * 1000); // 0-15 min spread
+        const hoursMin = Number(upcomingStep?.delay_hours_min || 0);
+        const hoursMax = Number(upcomingStep?.delay_hours_max || 0);
+        const delayMs = hoursMin > 0 || hoursMax > 0
+          ? randomBetween(hoursMin, Math.max(hoursMin, hoursMax), rng) * 3_600_000
+          : (upcomingStep
+            ? randomBetween(upcomingStep.delay_days_min, upcomingStep.delay_days_max, rng)
+            : 2) * 86_400_000;
+        const jitterMs = Math.floor(rng() * 15 * 60 * 1000);
         cl.status = 'in_progress';
-        cl.next_send_at = new Date(nowMs + delayDays * 86_400_000 + jitterMs).toISOString();
+        cl.next_send_at = new Date(nowMs + delayMs + jitterMs).toISOString();
       }
       dirtyCampaignLeads.set(cl.id, cl);
 
@@ -634,7 +713,35 @@ export async function runSchedulerTick({
         error_message: '',
         created_at: nowIso,
       };
-      newLogs.push(sentLog);
+      let logged = false;
+      try {
+        await repo.flushBatch({ appends: { send_log: [sentLog] } });
+        logged = true;
+      } catch {
+        try {
+          await repo.flushBatch({ appends: { send_log: [sentLog] } });
+          logged = true;
+        } catch {
+          logged = false;
+        }
+      }
+      if (!logged) {
+        cl.status = 'paused';
+        cl.last_error = 'Send may have succeeded but the log could not be saved. Check Sent before retrying.';
+        cl.updated_at = nowIso;
+        dirtyCampaignLeads.set(cl.id, cl);
+        stats.failed += 1;
+        continue;
+      }
+      try {
+        await repo.flushBatch({ upserts: { campaign_leads: [cl], inboxes: [chosenInbox] } });
+      } catch {
+        cl.status = 'paused';
+        cl.last_error = 'Sent but progress not saved. Check the log before retrying this lead.';
+        cl.updated_at = nowIso;
+        try { await repo.flushBatch({ upserts: { campaign_leads: [cl] } }); } catch { /* claim stays */ }
+      }
+
       send_log.push(sentLog);
     }
 
@@ -663,4 +770,9 @@ export async function runSchedulerTick({
   });
 
   return stats;
+}
+
+export async function runSchedulerTick(options = {}) {
+  const repo = options.repo || getSharedRepository();
+  return withWorkerLock(repo, () => schedulerTick({ ...options, repo }));
 }

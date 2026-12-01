@@ -65,6 +65,9 @@ export async function sendViaSmtp({ inbox, to, subject, text, html, inReplyTo, r
     html,
     messageId,
     headers,
+  }).catch((err) => {
+    err.attemptedMessageId = messageId;
+    throw err;
   });
 
   const resolvedMessageId = info.messageId || messageId;
@@ -107,8 +110,9 @@ export async function pollViaImap({ inbox, sinceDate }) {
     try {
       const searchSince = sinceDate ? new Date(sinceDate) : new Date(Date.now() - 24 * 60 * 60 * 1000);
       const uids = await client.search({ since: searchSince }, { uid: true });
-      const recentUids = uids.slice(-100); // cap per poll to stay bounded
+      const recentUids = uids; // Fetch all matches; advancing the checkpoint must not discard a backlog.
 
+      if (recentUids.length === 0) return messages;
       for await (const msg of client.fetch(recentUids, { source: true, uid: true }, { uid: true })) {
         if (!msg.source) continue;
         const parsed = await simpleParser(msg.source);
@@ -149,4 +153,56 @@ export async function pollViaImap({ inbox, sinceDate }) {
   }
 
   return messages;
+}
+
+async function withImap(inbox, fn) {
+  const creds = inbox.credentials_json || {};
+  const host = creds.imap_host || creds.imapHost;
+  const port = Number(creds.imap_port || creds.imapPort || 993);
+  const secure = creds.imap_secure !== undefined ? Boolean(creds.imap_secure) : port === 993;
+  const user = creds.imap_user || creds.imapUser || inbox.email;
+  const pass = creds.imap_pass || creds.imapPass;
+  if (!host || !user || !pass) return null;
+  const client = new ImapFlow({ host, port, secure, auth: { user, pass }, logger: false });
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.logout().catch(() => {});
+  }
+}
+
+export async function findImapThreadReply({ inbox, messageId }) {
+  if (!messageId) return null;
+  return withImap(inbox, async (client) => {
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      let uids = await client.search({ header: ['In-Reply-To', messageId] }, { uid: true });
+      if (!uids?.length) uids = await client.search({ header: ['References', messageId] }, { uid: true });
+      if (!uids?.length) return null;
+      return { messageId };
+    } finally {
+      lock.release();
+    }
+  });
+}
+
+export async function findImapSentMessage({ inbox, messageId }) {
+  if (!messageId) return null;
+  return withImap(inbox, async (client) => {
+    const boxes = ['Sent', 'Sent Items', 'Sent Mail', '[Gmail]/Sent Mail'];
+    for (const box of boxes) {
+      let lock;
+      try {
+        lock = await client.getMailboxLock(box);
+        const uids = await client.search({ header: ['Message-ID', messageId] }, { uid: true });
+        if (uids?.length) return { messageId, threadId: messageId };
+      } catch {
+        // Mailbox name differs by provider.
+      } finally {
+        lock?.release();
+      }
+    }
+    return null;
+  });
 }

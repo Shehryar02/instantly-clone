@@ -9,8 +9,8 @@ function loadOAuthFromFile() {
   try {
     const resolved = path.isAbsolute(filePath)
       ? filePath
-      : path.resolve(process.cwd(), filePath);
-    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+      : path.resolve(/* turbopackIgnore: true */ process.cwd(), filePath);
+    const parsed = JSON.parse(fs.readFileSync(/* turbopackIgnore: true */ resolved, 'utf8'));
     return parsed.web || parsed.installed || parsed || {};
   } catch {
     return {};
@@ -131,6 +131,9 @@ export async function sendViaGmail({
   const res = await gmail.users.messages.send({
     userId: 'me',
     requestBody,
+  }).catch((err) => {
+    err.attemptedMessageId = generatedMessageId;
+    throw err;
   });
 
   // Fetch actual Message-ID header assigned or retained by Gmail
@@ -156,19 +159,19 @@ export async function sendViaGmail({
   };
 }
 
-export async function pollViaGmail({ inbox, sinceDate }) {
-  const gmail = createGmailClient(inbox);
+export async function pollViaGmail({ inbox, sinceDate, gmailClient }) {
+  const gmail = gmailClient || createGmailClient(inbox);
   const epochSec = sinceDate
     ? Math.floor(new Date(sinceDate).getTime() / 1000)
     : Math.floor((Date.now() - 24 * 60 * 60 * 1000) / 1000);
 
-  const listRes = await gmail.users.messages.list({
-    userId: 'me',
-    q: `after:${epochSec}`,
-    maxResults: 100,
-  });
-
-  const items = listRes.data.messages || [];
+  const items = [];
+  let pageToken;
+  do {
+    const page = await gmail.users.messages.list({ userId: 'me', q: `after:${epochSec - 60}`, maxResults: 100, pageToken });
+    items.push(...(page.data.messages || []));
+    pageToken = page.data.nextPageToken;
+  } while (pageToken);
   const messages = [];
 
   for (const item of items) {
@@ -206,4 +209,34 @@ export async function pollViaGmail({ inbox, sinceDate }) {
   }
 
   return messages;
+}
+
+export async function findGmailThreadReply({ inbox, messageId, gmailClient }) {
+  if (!messageId) return null;
+  const creds = inbox.credentials_json || {};
+  if (!gmailClient && !creds.refresh_token) return null;
+  const gmail = gmailClient || createGmailClient(inbox);
+  const quoted = `"${String(messageId).replace(/"/g, '')}"`;
+  const list = await gmail.users.messages.list({
+    userId: 'me',
+    q: `in:inbox (inreplyto:${quoted} OR references:${quoted})`,
+    maxResults: 1,
+  });
+  if (!list.data.messages?.length) return null;
+  return { messageId: list.data.messages[0].id };
+}
+
+export async function findGmailSentMessage({ inbox, messageId, gmailClient }) {
+  if (!messageId) return null;
+  const creds = inbox.credentials_json || {};
+  if (!gmailClient && !creds.refresh_token) return null;
+  const gmail = gmailClient || createGmailClient(inbox);
+  const quoted = `"${String(messageId).replace(/"/g, '')}"`;
+  const list = await gmail.users.messages.list({
+    userId: 'me',
+    q: `in:sent rfc822msgid:${quoted}`,
+    maxResults: 1,
+  });
+  if (!list.data.messages?.length) return null;
+  return { messageId, threadId: list.data.messages[0].threadId || messageId };
 }

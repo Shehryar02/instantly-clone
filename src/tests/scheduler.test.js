@@ -186,7 +186,7 @@ test('assignLeadsToCampaign enforces verification, suppression, and active-campa
   });
 
   const repo = new InMemoryRepository(seed);
-  const res = await assignLeadsToCampaign('camp-1', {}, repo);
+  const res = await assignLeadsToCampaign('camp-1', {}, repo, new Date('2026-11-30T15:00:00Z'));
 
   assert.equal(res.added, 1); // Only lead-1 qualifies
   assert.equal(res.skipped.suppressed, 1); // lead-2
@@ -199,7 +199,7 @@ test('scheduler skips missing required variables, paces sends, and threads follo
   // Remove lead-4 so we focus on lead-1, lead-2, lead-3
   seed.leads = seed.leads.slice(0, 3);
   const repo = new InMemoryRepository(seed);
-  await assignLeadsToCampaign('camp-1', {}, repo);
+  await assignLeadsToCampaign('camp-1', {}, repo, new Date('2026-11-30T15:00:00Z'));
 
   const sentCalls = [];
   const fakeSender = async (payload) => {
@@ -250,7 +250,7 @@ test('pause and resume preserve lead step progress and thread state', async () =
   const { now, seed } = makeBaseSeed();
   seed.leads = [seed.leads[0]];
   const repo = new InMemoryRepository(seed);
-  await assignLeadsToCampaign('camp-1', {}, repo);
+  await assignLeadsToCampaign('camp-1', {}, repo, new Date('2026-11-30T15:00:00Z'));
 
   const fakeSender = async (payload) => ({
     messageId: '<step1-id@domain.com>',
@@ -278,7 +278,7 @@ test('auth failure auto-pauses inbox and bounce rate threshold auto-pauses campa
   seed.campaigns[0].inbox_ids_json = ['inb-1'];
   seed.leads = [seed.leads[0]];
   const repo = new InMemoryRepository(seed);
-  await assignLeadsToCampaign('camp-1', {}, repo);
+  await assignLeadsToCampaign('camp-1', {}, repo, new Date('2026-11-30T15:00:00Z'));
 
   const authFailSender = async () => {
     const err = new Error('535 5.7.8 Authentication failed');

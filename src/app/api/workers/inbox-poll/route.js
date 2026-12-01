@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
+import { apiFailure } from '@/lib/api/http';
 import { verifyCronAuth } from '@/lib/api/auth';
 import { runReplyBounceWorker } from '@/lib/campaigns/reply-worker';
+import { writeHeartbeat } from '@/lib/campaigns/worker-state';
 
 async function handle(req) {
   const denied = verifyCronAuth(req);
@@ -8,12 +10,11 @@ async function handle(req) {
 
   try {
     const stats = await runReplyBounceWorker();
+    await writeHeartbeat('inbox_poll', stats || {});
     return NextResponse.json({ ok: true, stats });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Inbox poll worker failed' },
-      { status: 500 }
-    );
+    await writeHeartbeat('inbox_poll', {}, error instanceof Error ? error.message : 'Inbox poll worker failed');
+    return apiFailure(error, 'Inbox poll worker failed');
   }
 }
 

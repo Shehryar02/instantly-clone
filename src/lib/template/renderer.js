@@ -140,6 +140,7 @@ export function renderEmailTemplate({
   step1Subject = '',
   baseUrl,
   rng = Math.random,
+  previewMode = false,
 }) {
   const leadVars = buildLeadVariables(lead);
 
@@ -176,7 +177,7 @@ export function renderEmailTemplate({
     };
   }
 
-  const unsubUrl = buildUnsubscribeUrl({
+  const unsubUrl = previewMode ? `${baseUrl || 'http://localhost:3000'}/api/unsubscribe?preview=1` : buildUnsubscribeUrl({
     campaignId: campaign.id || '',
     campaignLeadId,
     leadId: lead.id || '',

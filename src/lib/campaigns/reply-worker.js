@@ -1,3 +1,4 @@
+import { withWorkerLock } from './worker-state.js';
 import crypto from 'node:crypto';
 import { getSharedRepository } from '../sheets/repository.js';
 import { pollInboxMessages, isAuthError } from '../email/transport.js';
@@ -34,10 +35,24 @@ const NEGATIVE_PHRASES = [
   'spam',
 ];
 
+export function extractReplyText(value) {
+  const lines = String(value || '').split(/\r?\n/);
+  const reply = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*(On .+wrote:|[-_]{2,}\s*(Original Message|Forwarded message)|From:\s|>)/i.test(line)) break;
+    if (/^\s*(---|--\s*)$/.test(line)) break;
+    if (/^\s*unsubscribe\s*:\s*https?:\/\//i.test(line)) break;
+    reply.push(line);
+  }
+  return reply.join('\n').trim();
+}
+
 export function classifyIncomingMessage(msg) {
   const from = String(msg.fromEmail || '').toLowerCase();
   const subject = String(msg.subject || '').toLowerCase();
-  const text = String(msg.text || '').toLowerCase();
+  const rawText = String(msg.text || '').toLowerCase();
+  const text = extractReplyText(msg.text).toLowerCase();
   const headers = msg.headers || {};
   const autoSubmitted = String(headers['auto-submitted'] || '').toLowerCase();
   const contentType = String(headers['content-type'] || '').toLowerCase();
@@ -58,16 +73,23 @@ export function classifyIncomingMessage(msg) {
     text.includes('recipient address rejected');
 
   if (isBounceSender || isBounceContent) {
-    // Extract failed recipient address if present
     let bouncedEmail = failedRecipients.split(/[,\s]+/)[0] || '';
     if (!bouncedEmail) {
       const match =
-        text.match(/final-recipient:\s*(?:rfc822;)?\s*([^\s<>]+@[^\s<>]+)/i) ||
-        text.match(/original-recipient:\s*(?:rfc822;)?\s*([^\s<>]+@[^\s<>]+)/i) ||
-        text.match(/<([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})>/i);
+        rawText.match(/final-recipient:\s*(?:rfc822;)?\s*([^\s<>]+@[^\s<>]+)/i) ||
+        rawText.match(/original-recipient:\s*(?:rfc822;)?\s*([^\s<>]+@[^\s<>]+)/i) ||
+        rawText.match(/<([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})>/i);
       if (match) bouncedEmail = match[1].toLowerCase();
     }
-    return { kind: 'bounce', bouncedEmail };
+    const statusCode = rawText.match(/\b([45])\.\d{1,3}\.\d{1,3}\b/)?.[1]
+      || rawText.match(/\b([45])\d{2}\b/)?.[1]
+      || '';
+    const softWords = ['mailbox full', 'temporarily unavailable', 'try again later', 'greylist', 'resources temporarily'];
+    const hardWords = ['user unknown', 'address not found', 'recipient address rejected', 'no such user', 'mailbox does not exist'];
+    let bounceClass = 'hard';
+    if (statusCode === '4' || softWords.some((word) => text.includes(word) || subject.includes(word))) bounceClass = 'soft';
+    if (statusCode === '5' || hardWords.some((word) => text.includes(word) || subject.includes(word))) bounceClass = 'hard';
+    return { kind: 'bounce', bouncedEmail, bounceClass };
   }
 
   // 2. Out-of-Office detection
@@ -94,7 +116,7 @@ export function classifyIncomingMessage(msg) {
 /**
  * Polls active inboxes and processes replies, OOO, bounces, and unsubscribes.
  */
-export async function runReplyBounceWorker({
+async function replyBounceWorker({
   repo = getSharedRepository(),
   now = new Date(),
   poller = pollInboxMessages,
@@ -130,6 +152,11 @@ export async function runReplyBounceWorker({
     if (cl.thread_id) clByThreadId.set(cl.thread_id.trim(), cl);
   }
 
+  const clById = new Map(campaign_leads.map((cl) => [cl.id, cl]));
+  for (const log of send_log) {
+    if (log.event_type === 'sent' && log.message_id && clById.has(log.campaign_lead_id)) clByMessageId.set(log.message_id.trim(), clById.get(log.campaign_lead_id));
+  }
+
   const seenInboundIds = new Set(
     send_log.map((l) => l.message_id).filter(Boolean)
   );
@@ -137,6 +164,7 @@ export async function runReplyBounceWorker({
   const dirtyCampaigns = new Map();
   const dirtyCampaignLeads = new Map();
   const dirtyInboxes = new Map();
+  const dirtyLeads = new Map();
   const newSuppressions = [];
   const newLogs = [];
 
@@ -234,7 +262,36 @@ export async function runReplyBounceWorker({
         });
       };
 
-      if (classification.kind === 'bounce') {
+      if (classification.kind === 'bounce' && classification.bounceClass === 'soft') {
+        const count = Number(matchedCl.soft_bounce_count || 0) + 1;
+        matchedCl.soft_bounce_count = count;
+        matchedCl.updated_at = nowIso;
+        if (count >= 3) {
+          matchedCl.status = 'paused';
+          matchedCl.next_send_at = '';
+          matchedCl.last_error = 'Soft bounce limit reached after 3 attempts';
+        } else {
+          const delayMs = Math.pow(2, count) * 3_600_000;
+          const base = matchedCl.next_send_at ? new Date(matchedCl.next_send_at).getTime() : now.getTime();
+          matchedCl.next_send_at = new Date(Math.max(now.getTime(), base) + delayMs).toISOString();
+          matchedCl.last_error = `Soft bounce ${count} of 3`;
+        }
+        dirtyCampaignLeads.set(matchedCl.id, matchedCl);
+        newLogs.push({
+          id: crypto.randomUUID(),
+          campaign_id: campaign.id,
+          campaign_lead_id: matchedCl.id,
+          lead_id: lead.id,
+          inbox_id: inbox.id,
+          step_number: matchedCl.current_step || 1,
+          variant_id: matchedCl.variant_id || '',
+          event_type: 'soft_bounced',
+          message_id: msg.messageId || '',
+          thread_id: matchedCl.thread_id || '',
+          error_message: matchedCl.last_error,
+          created_at: nowIso,
+        });
+      } else if (classification.kind === 'bounce') {
         stats.bounces += 1;
         if (campaign.stop_on_bounce !== false) {
           matchedCl.status = 'bounced';
@@ -242,6 +299,8 @@ export async function runReplyBounceWorker({
         }
         matchedCl.updated_at = nowIso;
         dirtyCampaignLeads.set(matchedCl.id, matchedCl);
+        lead.verification = 'Invalid';
+        dirtyLeads.set(lead.id, lead);
         addSuppression('bounced', msg.subject || msg.text);
 
         const logRow = {
@@ -348,7 +407,9 @@ export async function runReplyBounceWorker({
         }
 
         const suppressionReason = classification.isNegative ? 'negative_reply' : 'warm_lead';
-        addSuppression(suppressionReason, msg.text || msg.subject);
+        if (campaign.stop_on_reply !== false || classification.isNegative) {
+          addSuppression(suppressionReason, extractReplyText(msg.text) || msg.subject);
+        }
 
         newLogs.push({
           id: crypto.randomUUID(),
@@ -373,6 +434,7 @@ export async function runReplyBounceWorker({
       campaigns: Array.from(dirtyCampaigns.values()),
       campaign_leads: Array.from(dirtyCampaignLeads.values()),
       inboxes: Array.from(dirtyInboxes.values()),
+      leads: Array.from(dirtyLeads.values()),
     },
     appends: {
       suppression_list: newSuppressions,
@@ -381,4 +443,9 @@ export async function runReplyBounceWorker({
   });
 
   return stats;
+}
+
+export async function runReplyBounceWorker(options = {}) {
+  const repo = options.repo || getSharedRepository();
+  return withWorkerLock(repo, () => replyBounceWorker({ ...options, repo }));
 }

@@ -1,3 +1,4 @@
+import { encryptCredentials, decryptCredentials } from '../crypto/credentials.js';
 /**
  * Google Sheets database schema for all 7 Phase-1 tables.
  * Header normalization allows seamless compatibility with the existing
@@ -29,6 +30,7 @@ export const TABLE_DEFINITIONS = {
       { key: 'id', header: 'id', type: 'string' },
       { key: 'name', header: 'name', type: 'string' },
       { key: 'status', header: 'status', type: 'string', default: 'draft' },
+      { key: 'scheduled_at', header: 'scheduled_at', type: 'string' },
       { key: 'lead_filter_json', header: 'lead_filter_json', type: 'json', default: {} },
       { key: 'inbox_ids_json', header: 'inbox_ids_json', type: 'json', default: [] },
       { key: 'per_inbox_daily_cap', header: 'per_inbox_daily_cap', type: 'number', default: 30 },
@@ -67,6 +69,8 @@ export const TABLE_DEFINITIONS = {
       { key: 'step_number', header: 'step_number', type: 'number', default: 1 },
       { key: 'delay_days_min', header: 'delay_days_min', type: 'number', default: 0 },
       { key: 'delay_days_max', header: 'delay_days_max', type: 'number', default: 0 },
+      { key: 'delay_hours_min', header: 'delay_hours_min', type: 'number', default: 0 },
+      { key: 'delay_hours_max', header: 'delay_hours_max', type: 'number', default: 0 },
       { key: 'subject', header: 'subject', type: 'string' },
       { key: 'body', header: 'body', type: 'string' },
       { key: 'variants_json', header: 'variants_json', type: 'json', default: [] },
@@ -90,6 +94,7 @@ export const TABLE_DEFINITIONS = {
       { key: 'step1_subject', header: 'step1_subject', type: 'string' },
       { key: 'variant_id', header: 'variant_id', type: 'string' },
       { key: 'error_count', header: 'error_count', type: 'number', default: 0 },
+      { key: 'soft_bounce_count', header: 'soft_bounce_count', type: 'number', default: 0 },
       { key: 'last_error', header: 'last_error', type: 'string' },
       { key: 'updated_at', header: 'updated_at', type: 'string' },
     ],
@@ -104,12 +109,16 @@ export const TABLE_DEFINITIONS = {
       { key: 'credentials_json', header: 'credentials_json', type: 'json', default: {} },
       { key: 'status', header: 'status', type: 'string', default: 'active' },
       { key: 'daily_cap', header: 'daily_cap', type: 'number', default: 30 },
+      { key: 'hourly_cap', header: 'hourly_cap', type: 'number', default: 10 },
+      { key: 'timezone', header: 'timezone', type: 'string', default: 'UTC' },
       { key: 'warmup_enabled', header: 'warmup_enabled', type: 'boolean', default: false },
       { key: 'warmup_start_date', header: 'warmup_start_date', type: 'string' },
       { key: 'warmup_start_cap', header: 'warmup_start_cap', type: 'number', default: 5 },
       { key: 'warmup_increment_per_day', header: 'warmup_increment_per_day', type: 'number', default: 3 },
       { key: 'sent_today', header: 'sent_today', type: 'number', default: 0 },
       { key: 'sent_today_date', header: 'sent_today_date', type: 'string' },
+      { key: 'sent_this_hour', header: 'sent_this_hour', type: 'number', default: 0 },
+      { key: 'sent_hour_key', header: 'sent_hour_key', type: 'string' },
       { key: 'consecutive_errors', header: 'consecutive_errors', type: 'number', default: 0 },
       { key: 'last_polled_at', header: 'last_polled_at', type: 'string' },
       { key: 'pause_reason', header: 'pause_reason', type: 'string' },
@@ -252,12 +261,14 @@ export function rowToObject(tableName, headers, row) {
     }
   }
 
+  if (tableName === 'inboxes') obj.credentials_json = decryptCredentials(obj.credentials_json);
   return obj;
 }
 
 export function objectToRow(tableName, obj, existingHeaders = null) {
   const def = TABLE_DEFINITIONS[tableName];
   if (!def) throw new Error(`Unknown table: ${tableName}`);
+  if (tableName === 'inboxes') obj = { ...obj, credentials_json: encryptCredentials(obj.credentials_json) };
 
   if (!existingHeaders || existingHeaders.length === 0) {
     return def.columns.map((col) => serializeValue(obj[col.key], col));

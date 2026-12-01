@@ -1,5 +1,10 @@
 'use client';
+import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
 
+import Image from 'next/image';
+import { useRouter } from 'next/navigation';
+import { useConfirm } from '@/components/ConfirmationProvider';
+import { toast } from 'sonner';
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Send,
@@ -8,12 +13,10 @@ import {
   ShieldBan,
   RefreshCw,
   ExternalLink,
-  CheckCircle2,
-  AlertCircle,
-  X,
   Play,
   Inbox,
 } from 'lucide-react';
+import { dataChanged } from '@/components/useResource';
 import LeadsView from '@/components/LeadsView';
 import CampaignsView from '@/components/CampaignsView';
 import InboxesView from '@/components/InboxesView';
@@ -27,8 +30,9 @@ const NAV_ITEMS = [
 ];
 
 export default function OutreachWorkspacePage() {
+  const router = useRouter();
+  const confirm = useConfirm();
   const [activeNav, setActiveNav] = useState('campaigns');
-  const [notice, setNotice] = useState(null);
 
   const [sheetsStatus, setSheetsStatus] = useState({
     loading: true,
@@ -40,9 +44,22 @@ export default function OutreachWorkspacePage() {
   });
 
   const [runningWorker, setRunningWorker] = useState(null);
+  const [workerStatus, setWorkerStatus] = useState({ loading: true, stale: true, heartbeat: null });
+
+  const refreshWorkerStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/workers/status');
+      const data = await res.json();
+      setWorkerStatus({ loading: false, stale: Boolean(data.stale), heartbeat: data.heartbeat || null });
+    } catch {
+      setWorkerStatus({ loading: false, stale: true, heartbeat: null });
+    }
+  }, []);
 
   const notify = useCallback((type, text) => {
-    setNotice({ type, text, id: Date.now() });
+    const options = { id: `${type}:${text}` };
+    if (type === 'ok') toast.success(text, options);
+    else toast.error(text, { ...options, duration: 6500 });
   }, []);
 
   const checkSheetsStatus = useCallback(async () => {
@@ -56,7 +73,7 @@ export default function OutreachWorkspacePage() {
         spreadsheetTitle: data.spreadsheetTitle || 'Google Sheet',
         remoteRowCount: data.remoteRowCount || 0,
         spreadsheetUrl: data.spreadsheetUrl || '',
-        error: data.error || '',
+        error: errorText(data, ''),
       });
     } catch {
       setSheetsStatus({
@@ -71,17 +88,33 @@ export default function OutreachWorkspacePage() {
   }, []);
 
   useEffect(() => {
-    checkSheetsStatus();
-  }, [checkSheetsStatus]);
+    Promise.resolve().then(checkSheetsStatus);
+    Promise.resolve().then(refreshWorkerStatus);
+    const timer = setInterval(refreshWorkerStatus, 20000);
+    return () => clearInterval(timer);
+  }, [checkSheetsStatus, refreshWorkerStatus]);
+
+  useEffect(() => {
+    const section = NAV_ITEMS.find((item) => item.id === activeNav)?.label || 'Campaigns';
+    document.title = `${section} | OutreachFlow`;
+  }, [activeNav]);
 
   const triggerWorker = async (worker) => {
+    if (runningWorker) return;
+    if (!await confirm({ title: worker === 'scheduler' ? 'Run scheduler now?' : 'Poll inboxes now?', description: worker === 'scheduler' ? 'Eligible running campaigns may send real emails immediately.' : 'Check connected inboxes and update replies, bounces and suppression records.', confirmLabel: worker === 'scheduler' ? 'Run scheduler' : 'Poll inboxes' })) return;
     setRunningWorker(worker);
     try {
-      const endpoint =
-        worker === 'scheduler' ? '/api/workers/scheduler' : '/api/workers/inbox-poll';
-      const res = await fetch(endpoint, { method: 'POST' });
+      const res = await fetch('/api/workers/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ worker: worker === 'scheduler' ? 'scheduler' : 'inbox-poll' }),
+      });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Worker execution failed');
+      if (!res.ok) throw new Error(res.status === 401 ? 'Sign in again, then retry.' : errorText(data, 'Worker execution failed'));
+      if (data.stats?.busy) { notify('ok', 'A worker is already running.'); return; }
+      dataChanged();
+      await checkSheetsStatus();
+      await refreshWorkerStatus();
 
       if (worker === 'scheduler') {
         const s = data.stats || {};
@@ -104,27 +137,18 @@ export default function OutreachWorkspacePage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0b0c0f] text-zinc-100 flex flex-col md:flex-row">
+    <div className="outreach-workspace min-h-screen text-[#182230] flex flex-col md:flex-row">
       {/* Left Navigation Sidebar */}
-      <aside className="w-full md:w-60 shrink-0 border-b md:border-b-0 md:border-r border-zinc-800/80 bg-[#0e1014] flex flex-col justify-between">
+      <aside className="workspace-sidebar shrink-0 flex flex-col justify-between">
         <div>
-          {/* Brand */}
-          <div className="px-4 py-4 border-b border-zinc-800/80 flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="h-7 w-7 rounded-md bg-zinc-100 text-zinc-950 flex items-center justify-center font-bold text-xs tracking-tight">
-                OF
-              </div>
-              <div>
-                <div className="text-sm font-semibold tracking-tight text-zinc-100 leading-none">
-                  OutreachFlow
-                </div>
-                <div className="text-[10px] text-zinc-500 mt-1">Cold Email &amp; Sheets Sync</div>
-              </div>
-            </div>
+          <div className="workspace-brand">
+            <Image src="/artwork/paper-plane.webp" alt="" width={42} height={42} priority className="brand-artwork" />
+            <div><h1 className="brand-name">OutreachFlow</h1><p>Cold email campaigns and follow-ups</p></div>
           </div>
 
           {/* Nav Links */}
-          <nav className="p-2.5 flex md:flex-col gap-1 overflow-x-auto">
+          <div className="nav-caption">WORKSPACE</div>
+          <nav className="workspace-nav flex md:flex-col">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = activeNav === item.id;
@@ -132,13 +156,10 @@ export default function OutreachWorkspacePage() {
                 <button
                   key={item.id}
                   onClick={() => setActiveNav(item.id)}
-                  className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap transition ${
-                    active
-                      ? 'bg-zinc-800/90 text-zinc-100'
-                      : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                  }`}
+                  aria-current={active ? 'page' : undefined}
+                  className={`workspace-nav-item ${active ? 'is-active' : ''}`}
                 >
-                  <Icon className={`h-4 w-4 ${active ? 'text-blue-400' : 'text-zinc-500'}`} />
+                  <Icon className="h-[22px] w-[22px]" strokeWidth={1.8} />
                   {item.label}
                 </button>
               );
@@ -146,20 +167,30 @@ export default function OutreachWorkspacePage() {
           </nav>
         </div>
 
+        <div className="sidebar-brand-art" aria-hidden="true">
+          <Image src="/artwork/paper-plane.webp" alt="" width={150} height={150} className="sidebar-brand-plane" />
+        </div>
         {/* Bottom Workspace Controls */}
-        <div className="hidden md:block p-3 space-y-3 border-t border-zinc-800/80">
+        <div className="sidebar-controls space-y-3">
           {/* Worker Triggers */}
-          <div className="rounded-lg border border-zinc-800/80 bg-[#111318] p-2.5 space-y-1.5">
-            <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500 px-1">
+          <div className="worker-panel space-y-1.5">
+            <div className="text-[10px] font-medium uppercase tracking-wider text-[#98a2b3] px-1">
               Workers
             </div>
+            <p className={`px-1 text-[11px] ${workerStatus.stale ? 'text-amber-700' : 'text-emerald-700'}`}>
+              {workerStatus.loading
+                ? 'Checking worker…'
+                : workerStatus.stale
+                  ? 'Worker is not running. Emails will not send.'
+                  : `Worker live${workerStatus.heartbeat?.scheduler?.sent != null ? ` · last tick sent ${workerStatus.heartbeat.scheduler.sent}` : ''}`}
+            </p>
             <button
               onClick={() => triggerWorker('scheduler')}
               disabled={runningWorker !== null}
-              className="w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[11px] text-zinc-300 hover:bg-zinc-800/80 disabled:opacity-50 transition"
+              className="w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[11px] text-[#475467] hover:bg-[#eaecf0]/80 disabled:opacity-50 transition"
             >
               <span className="inline-flex items-center gap-1.5">
-                <Play className="h-3 w-3 text-emerald-400" />
+                <Play className="h-3 w-3 text-emerald-600" />
                 Run Scheduler Tick
               </span>
               {runningWorker === 'scheduler' && <RefreshCw className="h-3 w-3 animate-spin" />}
@@ -167,30 +198,36 @@ export default function OutreachWorkspacePage() {
             <button
               onClick={() => triggerWorker('poll')}
               disabled={runningWorker !== null}
-              className="w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[11px] text-zinc-300 hover:bg-zinc-800/80 disabled:opacity-50 transition"
+              className="w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[11px] text-[#475467] hover:bg-[#eaecf0]/80 disabled:opacity-50 transition"
             >
               <span className="inline-flex items-center gap-1.5">
-                <Inbox className="h-3 w-3 text-blue-400" />
+                <Inbox className="h-3 w-3 text-blue-600" />
                 Poll Replies &amp; Bounces
               </span>
               {runningWorker === 'poll' && <RefreshCw className="h-3 w-3 animate-spin" />}
             </button>
           </div>
 
+<details className="worker-settings"><summary>Worker actions</summary>
+            <div className="mobile-worker-actions">
+              <button disabled={runningWorker !== null} onClick={() => triggerWorker('scheduler')}><Play size={13} /> Run scheduler</button>
+              <button disabled={runningWorker !== null} onClick={() => triggerWorker('poll')}><Inbox size={13} /> Poll replies</button>
+            </div>
+          </details>
           {/* Google Sheets Connection Card */}
-          <div className="rounded-lg border border-zinc-800/80 bg-[#111318] p-2.5 text-[11px]">
+          <div className="connection-panel text-[11px]">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 min-w-0">
                 <span
                   className={`h-2 w-2 rounded-full shrink-0 ${
                     sheetsStatus.loading
-                      ? 'bg-zinc-500'
+                      ? 'bg-[#d0d5dd]'
                       : sheetsStatus.connected
                         ? 'bg-emerald-400'
                         : 'bg-amber-400'
                   }`}
                 />
-                <span className="font-medium text-zinc-200 truncate">
+                <span className="font-medium text-[#344054] truncate">
                   {sheetsStatus.loading
                     ? 'Connecting...'
                     : sheetsStatus.connected
@@ -205,7 +242,7 @@ export default function OutreachWorkspacePage() {
                     target="_blank"
                     rel="noopener noreferrer"
                     title="Open Google Sheet"
-                    className="p-1 text-zinc-400 hover:text-zinc-100"
+                    className="p-1 text-[#667085] hover:text-[#182230]"
                   >
                     <ExternalLink className="h-3 w-3" />
                   </a>
@@ -213,14 +250,14 @@ export default function OutreachWorkspacePage() {
                 <button
                   onClick={checkSheetsStatus}
                   title="Refresh connection"
-                  className="p-1 text-zinc-400 hover:text-zinc-100"
+                  className="p-1 text-[#667085] hover:text-[#182230]"
                 >
                   <RefreshCw className={`h-3 w-3 ${sheetsStatus.loading ? 'animate-spin' : ''}`} />
                 </button>
               </div>
             </div>
             {!sheetsStatus.loading && !sheetsStatus.connected && sheetsStatus.error && (
-              <p className="mt-1 text-[10px] text-amber-400/90 line-clamp-2">
+              <p className="mt-1 text-[10px] text-amber-600/90 line-clamp-2">
                 {sheetsStatus.error}
               </p>
             )}
@@ -229,43 +266,27 @@ export default function OutreachWorkspacePage() {
       </aside>
 
       {/* Main Content Area */}
-      <main className="flex-1 min-w-0">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-6 space-y-5">
-          {notice && (
-            <div
-              className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs ${
-                notice.type === 'ok'
-                  ? 'border-emerald-500/25 bg-emerald-950/35 text-emerald-300'
-                  : 'border-rose-500/25 bg-rose-950/35 text-rose-300'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                {notice.type === 'ok' ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                ) : (
-                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
-                )}
-                <span>{notice.text}</span>
-              </div>
-              <button
-                onClick={() => setNotice(null)}
-                className="text-current/70 hover:text-current"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          )}
-
-          {activeNav === 'campaigns' && <CampaignsView onNotify={notify} />}
-          {activeNav === 'leads' && (
-            <LeadsView
-              onNotify={notify}
-              sheetsStatus={sheetsStatus}
-              onRefreshSheetsStatus={checkSheetsStatus}
-            />
-          )}
-          {activeNav === 'inboxes' && <InboxesView onNotify={notify} />}
-          {activeNav === 'suppression' && <SuppressionView onNotify={notify} />}
+      <main className="workspace-main flex-1 min-w-0">
+        <div className="workspace-topbar">
+          <div className="workspace-breadcrumb"><span>Workspace</span><span className="breadcrumb-separator">/</span><strong>{NAV_ITEMS.find((item) => item.id === activeNav)?.label}</strong></div>
+          <span className={`workspace-connection ${sheetsStatus.connected ? 'is-connected' : ''}`}><span />{sheetsStatus.loading ? 'Connecting to Sheets' : sheetsStatus.connected ? 'Google Sheets connected' : 'Sheets disconnected'}</span>
+          <button
+            type="button"
+            className="text-xs text-[#667085] hover:text-[#182230]"
+            onClick={async () => {
+              await fetch('/api/auth/logout', { method: 'POST' });
+              router.push('/login');
+              router.refresh();
+            }}
+          >
+            Sign out
+          </button>
+        </div>
+        <div className="workspace-content space-y-5">
+          <div hidden={activeNav !== 'campaigns'}><CampaignsView onNotify={notify} workerStale={!workerStatus.loading && workerStatus.stale} /></div>
+          <div hidden={activeNav !== 'leads'}><LeadsView onNotify={notify} sheetsStatus={sheetsStatus} onRefreshSheetsStatus={checkSheetsStatus} /></div>
+          <div hidden={activeNav !== 'inboxes'}><InboxesView onNotify={notify} /></div>
+          <div hidden={activeNav !== 'suppression'}><SuppressionView onNotify={notify} /></div>
         </div>
       </main>
     </div>

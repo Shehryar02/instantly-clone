@@ -1,14 +1,15 @@
 import { NextResponse } from 'next/server';
+import { apiFailure, readJson } from '@/lib/api/http';
+import { launchSchema } from '@/lib/api/schemas';
 import { launchCampaign } from '@/lib/campaigns/service';
 
 export async function POST(req, { params }) {
   try {
     const { id } = await params;
-    const body = await req.json().catch(() => ({}));
+    const body = launchSchema.parse(await readJson(req));
     const campaign = await launchCampaign(id, body);
     return NextResponse.json({ campaign });
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed to launch campaign';
-    return NextResponse.json({ error: msg }, { status: 400 });
+    return apiFailure(error, 'Failed to launch campaign');
   }
 }

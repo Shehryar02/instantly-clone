@@ -17,6 +17,7 @@ export class SheetsRepository {
     this.spreadsheetId = options.spreadsheetId || null;
     this.headersByTable = {};
     this.tabNamesByTable = {};
+    this.rowCountByTable = {};
     this.rowIndexByTable = {}; // tableName -> Map<id, 1-based row number>
     this.ensuredTables = new Set();
   }
@@ -67,6 +68,7 @@ export class SheetsRepository {
     (res.data.valueRanges || []).forEach((vr, idx) => {
       const tableName = tableNames[idx];
       const rows = vr.values || [];
+      this.rowCountByTable[tableName] = Math.max(0, rows.length - 1);
       const headers =
         rows.length > 0
           ? rows[0].map((h) => String(h || '').trim())
@@ -119,9 +121,11 @@ export class SheetsRepository {
 
     // If keyField !== 'id', build a quick lookup from loaded records
     let altRowMap = null;
+    let existingByKey = new Map();
     if (keyField !== 'id') {
       const existing = await this.getAll(tableName);
       altRowMap = new Map();
+      existingByKey = new Map(existing.map((rec) => [String(rec[keyField] || '').trim().toLowerCase(), rec]));
       for (const rec of existing) {
         const keyVal = String(rec[keyField] || '').trim().toLowerCase();
         const rowNum = this.rowIndexByTable[tableName]?.get(rec.id);
@@ -132,7 +136,10 @@ export class SheetsRepository {
     const updates = [];
     const appends = [];
 
-    for (const record of records) {
+    const uniqueRecords = [...new Map(records.map((r) => [String(r[keyField] || '').trim().toLowerCase(), r])).values()];
+    for (let record of uniqueRecords) {
+      const prior = existingByKey.get(String(record[keyField] || '').trim().toLowerCase());
+      if (prior && keyField !== 'id') record = { ...record, id: prior.id };
       const rowValues = objectToRow(tableName, record, headers);
       const matchedRow =
         keyField === 'id'
@@ -153,7 +160,7 @@ export class SheetsRepository {
       await this.sheets.spreadsheets.values.batchUpdate({
         spreadsheetId: this.spreadsheetId,
         requestBody: {
-          valueInputOption: 'USER_ENTERED',
+          valueInputOption: 'RAW',
           data: updates,
         },
       });
@@ -163,7 +170,7 @@ export class SheetsRepository {
       const appendRes = await this.sheets.spreadsheets.values.append({
         spreadsheetId: this.spreadsheetId,
         range: `${tabName}!A:${endCol}`,
-        valueInputOption: 'USER_ENTERED',
+        valueInputOption: 'RAW',
         insertDataOption: 'INSERT_ROWS',
         requestBody: {
           values: appends.map((a) => a.rowValues),
@@ -190,22 +197,35 @@ export class SheetsRepository {
 
   async appendRows(tableName, records) {
     if (!records || records.length === 0) return { appended: 0 };
+    let rows = records;
+    if (tableName === 'campaign_leads') {
+      const current = await this.getAll(tableName);
+      const seen = new Set(current.map((row) => `${row.campaign_id}:${row.lead_id}`));
+      rows = [];
+      for (const record of records) {
+        const key = `${record.campaign_id}:${record.lead_id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push(record);
+      }
+      if (rows.length === 0) return { appended: 0 };
+    }
     await this.ensureTables([tableName]);
     const headers = this.headersByTable[tableName];
     const tabName = this.tabNamesByTable[tableName];
     const endCol = columnLetter(headers.length - 1);
-    const values = records.map((r) => objectToRow(tableName, r, headers));
+    const values = rows.map((r) => objectToRow(tableName, r, headers));
 
     await this.sheets.spreadsheets.values.append({
       spreadsheetId: this.spreadsheetId,
       range: `${tabName}!A:${endCol}`,
-      valueInputOption: 'USER_ENTERED',
+      valueInputOption: 'RAW',
       insertDataOption: 'INSERT_ROWS',
       requestBody: { values },
     });
 
     delete this.rowIndexByTable[tableName];
-    return { appended: records.length };
+    return { appended: rows.length };
   }
 
   /**
@@ -222,20 +242,16 @@ export class SheetsRepository {
     const tabName = this.tabNamesByTable[tableName];
     const endCol = columnLetter(headers.length - 1);
 
-    await this.sheets.spreadsheets.values.clear({
+    // Rewrite and clear the old tail in one request, avoiding clear-then-write data loss.
+    const values = kept.map((r) => objectToRow(tableName, r, headers));
+    const previousRows = this.rowCountByTable[tableName] ?? current.length;
+    while (values.length < previousRows) values.push(headers.map(() => ''));
+    await this.sheets.spreadsheets.values.update({
       spreadsheetId: this.spreadsheetId,
-      range: `${tabName}!A2:${endCol}`,
+      range: `${tabName}!A2:${endCol}${previousRows + 1}`,
+      valueInputOption: 'RAW',
+      requestBody: { values },
     });
-
-    if (kept.length > 0) {
-      const values = kept.map((r) => objectToRow(tableName, r, headers));
-      await this.sheets.spreadsheets.values.update({
-        spreadsheetId: this.spreadsheetId,
-        range: `${tabName}!A2`,
-        valueInputOption: 'USER_ENTERED',
-        requestBody: { values },
-      });
-    }
 
     delete this.rowIndexByTable[tableName];
     return { deleted: deletedCount };
@@ -292,7 +308,7 @@ export class SheetsRepository {
       await this.sheets.spreadsheets.values.batchUpdate({
         spreadsheetId: this.spreadsheetId,
         requestBody: {
-          valueInputOption: 'USER_ENTERED',
+          valueInputOption: 'RAW',
           data: batchUpdates,
         },
       });
@@ -341,7 +357,7 @@ export class InMemoryRepository {
         (existing) => String(existing[keyField] || '').trim().toLowerCase() === key
       );
       if (idx >= 0) {
-        this.tables[tableName][idx] = structuredClone(rec);
+        this.tables[tableName][idx] = structuredClone(keyField === 'id' ? rec : { ...rec, id: this.tables[tableName][idx].id });
         updated += 1;
       } else {
         this.tables[tableName].push(structuredClone(rec));
@@ -353,10 +369,20 @@ export class InMemoryRepository {
 
   async appendRows(tableName, records) {
     this.tables[tableName] = this.tables[tableName] || [];
+    const seen = tableName === 'campaign_leads'
+      ? new Set(this.tables[tableName].map((row) => `${row.campaign_id}:${row.lead_id}`))
+      : null;
+    let appended = 0;
     for (const rec of records) {
+      if (seen) {
+        const key = `${rec.campaign_id}:${rec.lead_id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
       this.tables[tableName].push(structuredClone(rec));
+      appended += 1;
     }
-    return { appended: records.length };
+    return { appended };
   }
 
   async flushBatch({ upserts = {}, appends = {} }) {

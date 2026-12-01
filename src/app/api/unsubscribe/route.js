@@ -1,5 +1,7 @@
+import { withWorkerLock } from '@/lib/campaigns/worker-state';
 import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
+import { apiError, apiFailure, busyResponse } from '@/lib/api/http';
 import { verifyUnsubscribeToken } from '@/lib/crypto/tokens';
 import { getSharedRepository } from '@/lib/sheets/repository';
 
@@ -70,12 +72,20 @@ async function processUnsubscribe(token) {
   return { ok: true, email };
 }
 
-export async function GET(req) {
+function escapeHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function GETUnlocked(req) {
   const token = new URL(req.url).searchParams.get('token');
   const result = await processUnsubscribe(token);
 
   if (!result.ok) {
-    return new NextResponse(`<html><body><h2>${result.message}</h2></body></html>`, {
+    return new NextResponse(`<html><body><h2>${escapeHtml(result.message)}</h2></body></html>`, {
       status: result.status,
       headers: { 'Content-Type': 'text/html; charset=utf-8' },
     });
@@ -84,18 +94,32 @@ export async function GET(req) {
   return new NextResponse(
     `<html><body style="font-family:Arial,sans-serif;padding:40px;text-align:center;">
       <h2>You have been unsubscribed</h2>
-      <p>${result.email} has been removed from all future outreach campaigns.</p>
+      <p>${escapeHtml(result.email)} has been removed from all future outreach campaigns.</p>
     </body></html>`,
     { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
   );
 }
 
-export async function POST(req) {
+async function POSTUnlocked(req) {
   const urlToken = new URL(req.url).searchParams.get('token');
   const body = await req.json().catch(() => ({}));
   const result = await processUnsubscribe(urlToken || body.token);
-  if (!result.ok) {
-    return NextResponse.json({ error: result.message }, { status: result.status });
-  }
+  if (!result.ok) return apiError('bad_request', result.message, result.status);
   return NextResponse.json({ unsubscribed: true, email: result.email });
+}
+
+export async function GET(...args) {
+  try {
+    const result = await withWorkerLock(getSharedRepository(), () => GETUnlocked(...args));
+    if (result?.busy) return busyResponse();
+    return result;
+  } catch (err) { return apiFailure(err, 'Unsubscribe failed'); }
+}
+
+export async function POST(...args) {
+  try {
+    const result = await withWorkerLock(getSharedRepository(), () => POSTUnlocked(...args));
+    if (result?.busy) return busyResponse();
+    return result;
+  } catch (err) { return apiFailure(err, 'Unsubscribe failed'); }
 }

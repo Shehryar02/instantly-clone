@@ -1,11 +1,16 @@
 import { NextResponse } from 'next/server';
+import { apiFailure, readJson } from '@/lib/api/http';
+import { campaignWriteSchema } from '@/lib/api/schemas';
 import { getSharedRepository } from '@/lib/sheets/repository';
 import { updateCampaign, deleteCampaign } from '@/lib/campaigns/service';
 import { computeCampaignAnalytics } from '@/lib/campaigns/analytics';
 
-export async function GET(_req, { params }) {
+export async function GET(req, { params }) {
   try {
     const { id } = await params;
+    const url = new URL(req.url);
+    const from = url.searchParams.get('from') || '';
+    const to = url.searchParams.get('to') || '';
     const repo = getSharedRepository();
     const { campaigns, campaign_steps, campaign_leads, send_log, inboxes } = await repo.loadTables([
       'campaigns',
@@ -16,9 +21,7 @@ export async function GET(_req, { params }) {
     ]);
 
     const campaign = campaigns.find((c) => c.id === id);
-    if (!campaign) {
-      return NextResponse.json({ error: 'Campaign not found' }, { status: 404 });
-    }
+    if (!campaign) return apiFailure(new Error('Campaign not found'));
 
     const steps = campaign_steps
       .filter((s) => s.campaign_id === id)
@@ -28,27 +31,24 @@ export async function GET(_req, { params }) {
       campaignLeads: campaign_leads,
       sendLogs: send_log,
       inboxes,
+      from,
+      to,
     });
 
     return NextResponse.json({ campaign, steps, analytics });
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to fetch campaign' },
-      { status: 500 }
-    );
+    return apiFailure(error, 'Failed to fetch campaign');
   }
 }
 
 export async function PATCH(req, { params }) {
   try {
     const { id } = await params;
-    const body = await req.json();
+    const body = campaignWriteSchema.parse(await readJson(req));
     const result = await updateCampaign(id, body);
     return NextResponse.json(result);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed to update campaign';
-    const status = msg.includes('not found') ? 404 : 400;
-    return NextResponse.json({ error: msg }, { status });
+    return apiFailure(error, 'Failed to update campaign');
   }
 }
 
@@ -58,8 +58,6 @@ export async function DELETE(_req, { params }) {
     const result = await deleteCampaign(id);
     return NextResponse.json(result);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Failed to delete campaign';
-    const status = msg.includes('not found') ? 404 : 400;
-    return NextResponse.json({ error: msg }, { status });
+    return apiFailure(error, 'Failed to delete campaign');
   }
 }

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { google } from 'googleapis';
+import { getEnv } from '../env.js';
 import { TABLE_DEFINITIONS, columnLetter, normalizeHeaderKey } from './schema.js';
 
 function normalizePrivateKey(rawKey) {
@@ -29,6 +30,7 @@ function normalizePrivateKey(rawKey) {
 }
 
 export function getGoogleSheetsClient() {
+  getEnv();
   let email = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL?.trim();
   let privateKey = normalizePrivateKey(process.env.GOOGLE_PRIVATE_KEY);
   const spreadsheetId = process.env.GOOGLE_SHEETS_SPREADSHEET_ID?.trim();
@@ -38,8 +40,8 @@ export function getGoogleSheetsClient() {
   if ((!email || !privateKey) && keyFile) {
     const resolvedPath = path.isAbsolute(keyFile)
       ? keyFile
-      : path.resolve(process.cwd(), keyFile);
-    const json = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
+      : path.resolve(/* turbopackIgnore: true */ process.cwd(), keyFile);
+    const json = JSON.parse(fs.readFileSync(/* turbopackIgnore: true */ resolvedPath, 'utf8'));
     email = email || json.client_email;
     privateKey = privateKey || normalizePrivateKey(json.private_key);
   }
