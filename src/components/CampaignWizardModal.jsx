@@ -583,7 +583,7 @@ export default function CampaignWizardModal({
     <div role="dialog" aria-modal="true" aria-label="Campaign setup" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 backdrop-blur-sm p-4">
       <div className="campaign-dialog w-full max-w-4xl max-h-[92vh] flex flex-col rounded-xl border border-[#eaecf0] bg-[#ffffff] shadow-2xl overflow-hidden">
         {/* Top Modal Bar */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-[#eaecf0]/80 bg-[#ffffff]">
+        <div className="flex shrink-0 items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4 border-b border-[#eaecf0]/80 bg-[#ffffff]">
           <div>
             <h2 className="text-sm font-semibold text-[#182230]">
               {editingCampaignId ? `Edit Campaign · ${draft?.name || ''}` : 'Create New Campaign'}
@@ -603,7 +603,7 @@ export default function CampaignWizardModal({
         </div>
 
         {/* Stepper Bar (Instantly / Apollo style) */}
-        <div className="wizard-stepper px-6 py-3 border-b border-[#eaecf0]/80 bg-[#ffffff] grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div className="wizard-stepper shrink-0 px-3 py-2 sm:px-6 sm:py-3 border-b border-[#eaecf0]/80 bg-[#ffffff] flex gap-2 overflow-x-auto">
           {WIZARD_STEPS.map((s) => {
             const Icon = s.icon;
             const active = wizardStep === s.id;
@@ -614,7 +614,7 @@ export default function CampaignWizardModal({
                 type="button"
                 disabled={submitting || loading || Boolean(loadError)}
                 onClick={() => goToStep(s.id)}
-                className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs border transition ${
+                className={`flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs border transition ${
                   active
                     ? 'border-blue-500/50 bg-blue-500/10 text-[#182230]'
                     : passed
@@ -643,7 +643,7 @@ export default function CampaignWizardModal({
         </div>
 
         {/* Step Body */}
-        <fieldset disabled={submitting || testSending} className="min-w-0 flex-1 overflow-y-auto p-6">
+        <fieldset disabled={submitting || testSending} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
           {actionError && <div role="alert" className="mb-4 rounded border border-rose-900 bg-rose-100/30 p-3 text-xs text-rose-800">{actionError}</div>}
           {loadError ? <RequestError error={loadError} onRetry={() => setRetry((n) => n + 1)} /> : loading || !draft ? (
             <div className="py-16 text-center text-xs text-[#667085]">Loading campaign setup...</div>
@@ -673,7 +673,9 @@ export default function CampaignWizardModal({
                         </p>
                       </div>
                       <span className="rounded-full border border-blue-500/30 bg-blue-500/10 px-3 py-1 text-[11px] font-medium text-blue-700">
-                        {eligibleLeadsPreview.length} eligible leads matched
+                        {targetMode === 'manual'
+                          ? `${selectedLeadIds.size} selected`
+                          : `${eligibleLeadsPreview.length} eligible`}
                       </span>
                     </div>
 
@@ -751,16 +753,24 @@ export default function CampaignWizardModal({
                             value={leadSearch}
                             onChange={(e) => setLeadSearch(e.target.value)}
                             placeholder="Search leads by name, email, business..."
+                            spellCheck={false}
+                            autoComplete="off"
                             className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#eaecf0] bg-[#ffffff] text-[#182230] focus:border-blue-500 focus:outline-none"
                           />
                         </div>
-                        <div className="max-h-56 overflow-y-auto rounded-lg border border-[#eaecf0] divide-y divide-[#eaecf0]/60 bg-[#ffffff]">
+                        <div className="text-[11px] text-[#667085]">
+                          {filteredManualLeads.length} match{filteredManualLeads.length === 1 ? '' : 'es'}
+                          {filteredManualLeads.length > 50 ? ' · showing the first 50' : ''}
+                        </div>
+                        <div className="max-h-64 overflow-y-auto rounded-lg border border-[#eaecf0] divide-y divide-[#eaecf0]/60 bg-[#ffffff]">
                           {filteredManualLeads.length === 0 ? (
                             <div className="p-4 text-center text-[#98a2b3]">
-                              No leads found in Google Sheets. Sync leads in the Leads &amp; Sheets tab first.
+                              {sheetLeads.length === 0
+                                ? 'No leads found in Google Sheets. Sync leads in the Leads & Sheets tab first.'
+                                : `No leads match “${leadSearch.trim()}”.`}
                             </div>
                           ) : (
-                            filteredManualLeads.map((l, idx) => (
+                            filteredManualLeads.slice(0, 50).map((l, idx) => (
                               <label
                                 key={`${l.id}-${idx}`}
                                 className="flex items-center justify-between px-3 py-2 hover:bg-[#f2f4f7]/60 cursor-pointer"
@@ -1383,7 +1393,7 @@ export default function CampaignWizardModal({
         </fieldset>
 
         {/* Footer Navigation */}
-        <div className="flex items-center justify-between gap-3 px-6 py-4 border-t border-[#eaecf0]/80 bg-[#ffffff]">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4 border-t border-[#eaecf0]/80 bg-[#ffffff]">
           <div>
             {wizardStep > 1 && (
               <button

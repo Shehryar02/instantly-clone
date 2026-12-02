@@ -120,7 +120,8 @@ input[type='checkbox'] { width: 14px; height: 14px; }
 .fixed.inset-0.z-50 button { border-radius: 6px; }
 .fixed.inset-0.z-50 fieldset { min-height: 100px; padding: 24px 28px; }
 .fixed.inset-0.z-50 pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.campaign-dialog { max-height: min(90dvh,820px); }
+.campaign-dialog { height: min(92dvh, 820px); max-height: min(92dvh, 820px); }
+.fixed.inset-0.z-50 .campaign-dialog fieldset { min-height: 0; overflow: auto; }
 .wizard-stepper { padding: 14px 24px; gap: 6px; background: #fcfcfd; }
 .wizard-stepper > button { padding: 8px 9px; background: transparent; border-color: transparent; font-size: 10px; }
 .wizard-stepper > button[class*='border-blue'] { background: #fff; border-color: #dbe6fe; color: #2563eb; }
