@@ -1,61 +1,61 @@
+import { pathToFileURL } from 'node:url';
 import { getEnv } from '../lib/env.js';
 import { runSchedulerTick } from '../lib/campaigns/scheduler.js';
 import { runReplyBounceWorker } from '../lib/campaigns/reply-worker.js';
-import { writeHeartbeat } from '../lib/campaigns/worker-state.js';
+import { acquireWorkerOwnership, writeHeartbeat, requestWorkerShutdown, workerMode } from '../lib/campaigns/worker-state.js';
+import { outboundSendingEnabled } from '../lib/campaigns/sending-policy.js';
 
-const SCHEDULER_INTERVAL_MS = 60_000;
-const POLL_EVERY_N_TICKS = 2;
-
-let tickCount = 0;
-let isShuttingDown = false;
-let schedulerBusy = false;
-let pollBusy = false;
-
-async function loop() {
-  if (isShuttingDown) return;
-  tickCount += 1;
-
-  if (!schedulerBusy) {
-    schedulerBusy = true;
-    try {
-      const stats = await runSchedulerTick();
-      console.log(`[scheduler] ${new Date().toISOString()}`, JSON.stringify(stats));
-      await writeHeartbeat('scheduler', stats || {});
-    } catch (err) {
-      console.error('[scheduler] error:', err);
-      await writeHeartbeat('scheduler', {}, err instanceof Error ? err.message : 'Scheduler failed');
-    } finally {
-      schedulerBusy = false;
-    }
+export function createWorkerLoop({ scheduler = runSchedulerTick, poll = runReplyBounceWorker, heartbeat = writeHeartbeat, clock = Date.now } = {}) {
+  let active = null, stopping = false, lastPoll = -Infinity;
+  async function cycle() {
+    if (stopping || active) return;
+    active = (async () => {
+      for (const [section, operation] of [['scheduler', scheduler], ['inbox_poll', poll]]) {
+        if (stopping) break;
+        if (section === 'inbox_poll' && clock() - lastPoll < 120_000) continue;
+        if (section === 'inbox_poll') lastPoll = clock();
+        try { const stats = await operation(); await heartbeat(section, stats || {}); }
+        catch { console.error(`[${section}] operation failed; no automatic replay of uncertain deliveries`); await heartbeat(section, {}, 'Operation failed').catch(() => {}); }
+      }
+    })();
+    try { await active; } finally { active = null; }
   }
-
-  if (tickCount % POLL_EVERY_N_TICKS === 0 && !pollBusy) {
-    pollBusy = true;
-    try {
-      const pollStats = await runReplyBounceWorker();
-      console.log(`[inbox-poll] ${new Date().toISOString()}`, JSON.stringify(pollStats));
-      await writeHeartbeat('inbox_poll', pollStats || {});
-    } catch (err) {
-      console.error('[inbox-poll] error:', err);
-      await writeHeartbeat('inbox_poll', {}, err instanceof Error ? err.message : 'Inbox poll failed');
-    } finally {
-      pollBusy = false;
-    }
-  }
+  return { cycle, async stop(timeoutMs = 30_000) {
+    stopping = true;
+    requestWorkerShutdown();
+    if (!active) return true;
+    let timer;
+    try { return await Promise.race([active.then(() => true), new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })]); }
+    finally { clearTimeout(timer); }
+  } };
 }
 
-getEnv();
-console.log('OutreachFlow workers started (scheduler every 60s, inbox poll every 120s)...');
-loop();
-const timer = setInterval(loop, SCHEDULER_INTERVAL_MS);
-
-function shutdown() {
-  if (isShuttingDown) return;
-  isShuttingDown = true;
-  clearInterval(timer);
-  console.log('Workers stopped cleanly.');
-  process.exit(0);
+export async function main() {
+  getEnv();
+  if (workerMode() === 'http') throw new Error('Standalone runner cannot start in HTTP worker mode');
+  const shutdownTimeout = Number(process.env.WORKER_SHUTDOWN_TIMEOUT_MS || 30_000);
+  if (!Number.isInteger(shutdownTimeout) || shutdownTimeout < 1 || shutdownTimeout > 300_000) throw new Error('WORKER_SHUTDOWN_TIMEOUT_MS must be between 1 and 300000');
+  const ownership = await acquireWorkerOwnership();
+  if (!outboundSendingEnabled()) console.log('Outbound sending is disabled. Reconciliation and inbox diagnostics still run.');
+  // Fail startup before scheduling any work if heartbeat storage is unavailable.
+  await writeHeartbeat('process', { running: true, outboundSendingEnabled: outboundSendingEnabled() });
+  const worker = createWorkerLoop();
+  let stopping = false;
+  const timer = setInterval(() => worker.cycle(), 60_000);
+  const pulse = setInterval(() => writeHeartbeat('process', { running: true, outboundSendingEnabled: outboundSendingEnabled() }).catch(() => {}), 30_000);
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true; clearInterval(timer); clearInterval(pulse);
+    const finished = await worker.stop(shutdownTimeout);
+    if (finished) { await writeHeartbeat('process', { running: false, outboundSendingEnabled: outboundSendingEnabled() }).catch(() => {}); await ownership.release(); process.exit(0); }
+    // Process exit releases kernel ownership. Delivery journals stay on disk and are not resent.
+    console.error('Shutdown deadline reached. Kernel ownership will release on exit. Unresolved delivery claims are retained.');
+    process.exit(1);
+  };
+  process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
+  console.log('Standalone worker started; scheduler 60s, inbox poll 120s');
+  await worker.cycle();
 }
-
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => { console.error('Worker startup failed; verify configuration and persistent lock ownership'); process.exitCode = 1; });
+}

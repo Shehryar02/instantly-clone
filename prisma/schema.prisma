@@ -1,0 +1,232 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Lead {
+  id                 String         @id
+  name               String         @default("")
+  business           String         @default("")
+  email              String         @unique
+  verification       String         @default("Unverified")
+  source             String         @default("Manual")
+  synced_at          String         @default("")
+  first_name         String         @default("")
+  last_name          String         @default("")
+  list_name          String         @default("")
+  timezone           String         @default("")
+  custom_fields_json Json           @default("{}")
+  created_at         String         @default("")
+  campaign_leads     CampaignLead[]
+
+  @@index([list_name])
+  @@index([verification])
+  @@map("leads")
+}
+
+model Campaign {
+  id                         String         @id
+  name                       String
+  status                     String         @default("draft")
+  scheduled_at               String         @default("")
+  lead_filter_json           Json           @default("{}")
+  inbox_ids_json             Json           @default("[]")
+  per_inbox_daily_cap        Int            @default(30)
+  rotation_rule              String         @default("round_robin")
+  timezone                   String         @default("UTC")
+  timezone_mode              String         @default("fixed")
+  sending_days_json          Json           @default("[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\"]")
+  window_start               String         @default("09:00")
+  window_end                 String         @default("17:00")
+  daily_limit                Int            @default(50)
+  min_delay_sec              Int            @default(120)
+  max_delay_sec              Int            @default(540)
+  stop_on_reply              Boolean        @default(true)
+  stop_on_bounce             Boolean        @default(true)
+  stop_on_unsubscribe        Boolean        @default(true)
+  bounce_threshold_pct       Float          @default(4)
+  physical_address           String         @default("")
+  unsubscribe_text           String         @default("Unsubscribe")
+  include_unsubscribe_footer Boolean        @default(true)
+  rr_cursor                  Int            @default(0)
+  pause_reason               String         @default("")
+  created_at                 String         @default("")
+  updated_at                 String         @default("")
+  steps                      CampaignStep[]
+  campaign_leads             CampaignLead[]
+  send_logs                  SendLog[]
+
+  @@index([status])
+  @@map("campaigns")
+}
+
+model CampaignStep {
+  id              String   @id
+  campaign_id     String
+  step_number     Int      @default(1)
+  delay_days_min  Int      @default(0)
+  delay_days_max  Int      @default(0)
+  delay_hours_min Int      @default(0)
+  delay_hours_max Int      @default(0)
+  subject         String   @default("")
+  body            String   @default("")
+  variants_json   Json     @default("[]")
+  created_at      String   @default("")
+  campaign        Campaign @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
+
+  @@index([campaign_id, step_number])
+  @@map("campaign_steps")
+}
+
+model CampaignLead {
+  id                String   @id
+  campaign_id       String
+  lead_id           String
+  assigned_inbox_id String   @default("")
+  current_step      Int      @default(0)
+  status            String   @default("pending")
+  skip_reason       String   @default("")
+  next_send_at      String   @default("")
+  last_sent_at      String   @default("")
+  thread_id         String   @default("")
+  message_id        String   @default("")
+  step1_subject     String   @default("")
+  variant_id        String   @default("")
+  error_count       Int      @default(0)
+  soft_bounce_count Int      @default(0)
+  last_error        String   @default("")
+  updated_at        String   @default("")
+  campaign          Campaign @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
+  lead              Lead     @relation(fields: [lead_id], references: [id], onDelete: Cascade)
+
+  @@unique([campaign_id, lead_id])
+  @@index([status, next_send_at])
+  @@index([lead_id])
+  @@index([assigned_inbox_id])
+  @@index([message_id])
+  @@index([thread_id])
+  @@map("campaign_leads")
+}
+
+model Inbox {
+  id                       String  @id
+  email                    String  @unique
+  display_name             String  @default("")
+  provider                 String  @default("smtp_imap")
+  credentials_json         Json    @default("{}")
+  status                   String  @default("active")
+  daily_cap                Int     @default(30)
+  hourly_cap               Int     @default(10)
+  timezone                 String  @default("UTC")
+  warmup_enabled           Boolean @default(false)
+  warmup_start_date        String  @default("")
+  warmup_start_cap         Int     @default(5)
+  warmup_increment_per_day Int     @default(3)
+  sent_today               Int     @default(0)
+  sent_today_date          String  @default("")
+  sent_this_hour           Int     @default(0)
+  sent_hour_key            String  @default("")
+  consecutive_errors       Int     @default(0)
+  last_polled_at           String  @default("")
+  pause_reason             String  @default("")
+
+  @@index([status])
+  @@map("inboxes")
+}
+
+model SuppressionEntry {
+  id                 String @id
+  email              String @unique
+  reason             String @default("")
+  source_campaign_id String @default("")
+  details            String @default("")
+  created_at         String @default("")
+
+  @@map("suppression_list")
+}
+
+model WorkerState {
+  id           String @id
+  updated_at   String @default("")
+  payload_json Json   @default("{}")
+
+  @@map("worker_state")
+}
+
+model SendLog {
+  id               String   @id
+  campaign_id      String
+  campaign_lead_id String   @default("")
+  lead_id          String   @default("")
+  inbox_id         String   @default("")
+  step_number      Int      @default(1)
+  variant_id       String   @default("")
+  event_type       String
+  message_id       String   @default("")
+  thread_id        String   @default("")
+  error_message    String   @default("")
+  created_at       String   @default("")
+  campaign         Campaign @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
+
+  @@index([campaign_id, created_at])
+  @@index([inbox_id, event_type, created_at])
+  @@index([message_id])
+  @@map("send_log")
+}
+
+model DeliveryJournal {
+  id                       String  @id
+  key                      String  @unique
+  campaign_lead_id         String?
+  step_number              Int?
+  inbox_id                 String  @default("")
+  kind                     String  @default("campaign")
+  state                    String
+  version                  Int     @default(1)
+  attempt                  Int     @default(1)
+  retryable                Boolean @default(false)
+  reason                   String  @default("")
+  evidence                 String  @default("")
+  reconciled_by            String  @default("")
+  message_id               String
+  log_write_started        Boolean @default(false)
+  enrollment_write_started Boolean @default(false)
+  inbox_write_started      Boolean @default(false)
+  prior_attempts_json      Json    @default("[]")
+  snapshot_json            Json?
+  created_at               String  @default("")
+  updated_at               String  @default("")
+
+  @@unique([campaign_lead_id, step_number])
+  @@index([state])
+  @@index([inbox_id, state])
+  @@map("delivery_journals")
+}
+
+model AppendJournal {
+  id            String @id
+  table_name    String
+  record_id     String
+  state         String @default("write_started")
+  evidence      String @default("")
+  created_at    String @default("")
+  reconciled_at String @default("")
+
+  @@unique([table_name, record_id])
+  @@map("append_journals")
+}
+
+model User {
+  id            String @id
+  email         String @unique
+  password_hash String
+  role          String @default("admin")
+  created_at    String @default("")
+  updated_at    String @default("")
+
+  @@map("users")
+}

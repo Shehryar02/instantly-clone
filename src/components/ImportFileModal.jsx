@@ -154,7 +154,7 @@ export default function ImportFileModal({
               <p className="text-xs text-[#667085]">
                 Extract columns from <code className="text-[#475467]">.csv</code>,{' '}
                 <code className="text-[#475467]">.xlsx</code>, or <code className="text-[#475467]">.xls</code> into
-                your staging sheet &amp; sync to Google Sheets
+                your staging list &amp; save to database
               </p>
             </div>
           </div>
@@ -508,7 +508,7 @@ export default function ImportFileModal({
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-40 disabled:pointer-events-none transition"
             >
               <CloudUpload className="h-3.5 w-3.5" />
-              Import &amp; Sync to Google Sheets
+              Import &amp; Save Leads
             </button>
           </div>
         </div>

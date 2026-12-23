@@ -1,137 +1,162 @@
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Client } from 'pg';
+import { getEnv } from '../env.js';
 
-const running = new WeakSet();
-const memoryClaims = new WeakMap();
-const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
+const context = new AsyncLocalStorage();
+const memoryBusy = new WeakSet();
+let ownerLease = null;
+let shutdownRequested = false;
+let testHeartbeat = null;
 
-async function stateDirectory() {
-  if (process.env.NODE_ENV === 'production' && !process.env.WORKER_STATE_DIR && !process.env.VERCEL) {
-    throw new Error('WORKER_STATE_DIR must point to persistent shared storage before running workers in production.');
-  }
-  const fallback = process.env.VERCEL ? '/tmp/outreachflow-worker' : '.runtime';
-  const dir = path.resolve(/* turbopackIgnore: true */ process.env.WORKER_STATE_DIR || fallback);
-  await fs.mkdir(dir, { recursive: true });
-  return dir;
+const WORKER_OWNER_LOCK_KEY = 'outreachflow_standalone_worker';
+const MUTATION_LOCK_KEY = 'outreachflow_mutation_lock';
+
+export function workerMode() {
+  const mode = process.env.WORKER_MODE || (process.env.NODE_ENV === 'production' ? 'standalone' : 'development');
+  if (!['standalone', 'http', 'development'].includes(mode)) throw new Error('Invalid WORKER_MODE');
+  if (process.env.NODE_ENV === 'production' && mode === 'development') throw new Error('Development worker mode is forbidden in production');
+  return mode;
 }
 
-// All worker processes that share a spreadsheet must also share this directory.
-// Locks never expire automatically: a crashed worker cannot silently permit a duplicate send.
+export function assertWorkerExecutionAllowed() {
+  if (shutdownRequested) throw new Error('Worker is shutting down');
+  if (process.env.NODE_ENV === 'production' && workerMode() === 'standalone' && !ownerLease) {
+    throw new Error('Standalone production execution requires dedicated worker ownership');
+  }
+}
+
+export function requestWorkerShutdown() { shutdownRequested = true; }
+export function resetWorkerShutdownForTests() { shutdownRequested = false; }
+export function workerIsStopping() { return shutdownRequested; }
+
+export async function acquireWorkerOwnership(options = {}) {
+  const createClient = options.createClient || (() => new Client({ connectionString: getEnv().DATABASE_URL }));
+  const client = createClient();
+  await client.connect();
+  try {
+    const res = await client.query('SELECT pg_try_advisory_lock(hashtext($1)) AS acquired', [WORKER_OWNER_LOCK_KEY]);
+    const acquired = Boolean(res.rows?.[0]?.acquired);
+    if (!acquired) {
+      await client.end().catch(() => {});
+      throw new Error('A standalone worker already owns this database');
+    }
+  } catch (error) {
+    await client.end().catch(() => {});
+    throw error;
+  }
+
+  let released = false;
+  client.on('error', () => {
+    if (!released) {
+      console.error('PostgreSQL advisory lock connection lost. Stopping worker.');
+      process.exit(1);
+    }
+  });
+
+  const lease = {
+    mechanism: 'pg_advisory_lock',
+    async release() {
+      if (released) return;
+      released = true;
+      if (ownerLease === lease) ownerLease = null;
+      await client.query('SELECT pg_advisory_unlock(hashtext($1))', [WORKER_OWNER_LOCK_KEY]).catch(() => {});
+      await client.end().catch(() => {});
+    },
+  };
+  ownerLease = lease;
+  return lease;
+}
+
 export async function withWorkerLock(repo, operation) {
-  if (running.has(repo)) return { busy: true };
-  running.add(repo);
-  let file;
-  let handle;
-  try {
-    if (!repo.tables) {
-      file = path.join(await stateDirectory(), `worker-${hash(process.env.GOOGLE_SHEETS_SPREADSHEET_ID || 'default')}.lock`);
-      try { handle = await fs.open(/* turbopackIgnore: true */ file, 'wx'); }
-      catch (err) {
-        if (err.code !== 'EEXIST') throw err;
-        if (!(await lockIsStale(file))) throw new Error('Another worker is active, or a previous worker needs recovery. Check the worker lock before retrying.');
-        await fs.unlink(file).catch(() => {});
-        handle = await fs.open(/* turbopackIgnore: true */ file, 'wx');
-      }
-      await handle.writeFile(JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }));
+  const isMemory = Boolean(repo?.tables && !repo?._prisma && typeof repo?.prisma === 'undefined');
+  const key = isMemory ? repo : MUTATION_LOCK_KEY;
+  if (context.getStore()?.has(key)) return operation();
+
+  if (isMemory) {
+    if (memoryBusy.has(repo)) return { busy: true };
+    memoryBusy.add(repo);
+    try {
+      return await context.run(new Set([...(context.getStore() || []), key]), operation);
+    } finally {
+      memoryBusy.delete(repo);
     }
-    return await operation();
+  }
+
+  // DatabaseRepository: acquire session-level PostgreSQL advisory lock so concurrent
+  // web/worker mutations serialize and immediately return { busy: true } on contention.
+  const client = new Client({ connectionString: getEnv().DATABASE_URL });
+  await client.connect();
+  let acquired = false;
+  try {
+    const res = await client.query('SELECT pg_try_advisory_lock(hashtext($1)) AS acquired', [MUTATION_LOCK_KEY]);
+    acquired = Boolean(res.rows?.[0]?.acquired);
+    if (!acquired) return { busy: true };
+    return await context.run(new Set([...(context.getStore() || []), key]), operation);
   } finally {
-    if (handle) { await handle.close(); await fs.unlink(file); }
-    running.delete(repo);
-  }
-}
-
-const HEARTBEAT_FILE = 'worker-heartbeat.json';
-const LOCK_MAX_AGE_MS = 15 * 60 * 1000;
-
-async function lockIsStale(file) {
-  try {
-    const data = JSON.parse(await fs.readFile(file, 'utf8'));
-    const started = new Date(data.started_at).getTime();
-    if (!Number.isFinite(started) || Date.now() - started > LOCK_MAX_AGE_MS) return true;
-    if (!data.pid) return true;
-    try {
-      process.kill(data.pid, 0);
-      return false;
-    } catch {
-      return true;
+    if (acquired) {
+      await client.query('SELECT pg_advisory_unlock(hashtext($1))', [MUTATION_LOCK_KEY]).catch(() => {});
     }
-  } catch {
-    return true;
+    await client.end().catch(() => {});
   }
 }
 
-async function writeSharedHeartbeat(current) {
-  const { getSharedRepository } = await import('../sheets/repository.js');
-  const repo = getSharedRepository();
-  await repo.upsertRows('worker_state', [{
-    id: 'heartbeat',
-    updated_at: current.updated_at,
-    payload_json: current,
-  }]);
-}
-
-async function readSharedHeartbeat() {
-  const { getSharedRepository } = await import('../sheets/repository.js');
-  const rows = await getSharedRepository().getAll('worker_state');
-  const row = rows.find((item) => item.id === 'heartbeat');
-  return row?.payload_json && typeof row.payload_json === 'object' ? row.payload_json : null;
-}
-
-export async function writeHeartbeat(section, stats = {}, error = '') {
-  try {
-    const file = path.join(await stateDirectory(), HEARTBEAT_FILE);
-    let current = {};
-    try { current = JSON.parse(await fs.readFile(file, 'utf8')); } catch { current = {}; }
+let heartbeatQueue = Promise.resolve();
+export function writeHeartbeat(section, stats = {}, error = '', repo = null) {
+  const write = async () => {
     const at = new Date().toISOString();
+    const isMemory = Boolean(repo?.tables) || process.env.NODE_ENV === 'test' || process.env.OUTREACH_TEST_MODE === '1';
+    if (isMemory && !repo?._prisma) {
+      const current = testHeartbeat ? { ...testHeartbeat } : {};
+      current.updated_at = at;
+      current.mode = workerMode();
+      current.pid = process.pid;
+      current.last_error = error ? 'Worker operation failed; inspect the restricted service log.' : '';
+      current[section] = { at, ...stats, error: current.last_error };
+      testHeartbeat = current;
+      return;
+    }
+
+    const { getPrismaClient } = await import('../db/client.js');
+    const prisma = repo?._prisma || getPrismaClient();
+    const existing = await prisma.workerState.findUnique({ where: { id: 'heartbeat' } });
+    const current = existing?.payload_json && typeof existing.payload_json === 'object'
+      ? { ...existing.payload_json }
+      : {};
     current.updated_at = at;
-    current.last_error = error || '';
-    current[section] = { at, ...stats, error: error || '' };
-    await fs.writeFile(file, JSON.stringify(current));
-    if (process.env.VERCEL) await writeSharedHeartbeat(current);
-  } catch {
-    // A heartbeat failure must not stop sending.
-  }
+    current.mode = workerMode();
+    current.pid = process.pid;
+    current.last_error = error ? 'Worker operation failed; inspect the restricted service log.' : '';
+    current[section] = { at, ...stats, error: current.last_error };
+    await prisma.workerState.upsert({
+      where: { id: 'heartbeat' },
+      create: { id: 'heartbeat', updated_at: at, payload_json: current },
+      update: { updated_at: at, payload_json: current },
+    });
+  };
+  const result = heartbeatQueue.then(write);
+  heartbeatQueue = result.catch(() => {});
+  return result;
 }
 
-export async function readHeartbeat() {
-  if (process.env.VERCEL) {
-    try {
-      const shared = await readSharedHeartbeat();
-      if (shared) return shared;
-    } catch {
-      // Fall through to the local file when the sheet is unavailable.
-    }
+export async function readHeartbeat(repo = null) {
+  if (process.env.NODE_ENV === 'test' || process.env.OUTREACH_TEST_MODE === '1') {
+    return testHeartbeat;
   }
   try {
-    const file = path.join(await stateDirectory(), HEARTBEAT_FILE);
-    return JSON.parse(await fs.readFile(file, 'utf8'));
+    const { getPrismaClient } = await import('../db/client.js');
+    const prisma = repo?._prisma || getPrismaClient();
+    const row = await prisma.workerState.findUnique({ where: { id: 'heartbeat' } });
+    return row?.payload_json || null;
   } catch {
     return null;
   }
 }
 
-export function isHeartbeatStale(heartbeat, now = Date.now(), maxAgeMs = 3 * 60 * 1000) {
-  const at = heartbeat?.updated_at;
-  if (!at) return true;
-  const time = new Date(at).getTime();
-  return !Number.isFinite(time) || now - time > maxAgeMs;
+export function resetHeartbeatForTests() {
+  testHeartbeat = null;
 }
 
-export async function claimDelivery(repo, key) {
-  if (repo.tables) {
-    let claims = memoryClaims.get(repo);
-    if (!claims) { claims = new Set(); memoryClaims.set(repo, claims); }
-    if (claims.has(key)) return null;
-    claims.add(key);
-    return async () => { claims.delete(key); };
-  }
-  const file = path.join(await stateDirectory(), `delivery-${hash(key)}.json`);
-  let handle;
-  try { handle = await fs.open(/* turbopackIgnore: true */ file, 'wx'); }
-  catch (err) { if (err.code === 'EEXIST') return null; throw err; }
-  try { await handle.writeFile(JSON.stringify({ key, started_at: new Date().toISOString() })); await handle.sync(); }
-  finally { await handle.close(); }
-  return async () => { await fs.unlink(file); };
+export function isHeartbeatStale(heartbeat, now = Date.now(), maxAgeMs = 3 * 60 * 1000) {
+  const time = new Date(heartbeat?.updated_at || '').getTime();
+  return !Number.isFinite(time) || now - time > maxAgeMs;
 }

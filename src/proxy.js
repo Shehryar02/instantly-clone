@@ -22,7 +22,7 @@ export function proxy(request) {
   const isPublic = PUBLIC_PATHS.has(pathname);
   const cron = isCronPath(pathname);
 
-  if (!cron && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) && !originAllowed(request)) {
+  if (!cron && pathname !== '/api/unsubscribe' && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) && !originAllowed(request)) {
     return NextResponse.json(
       { ok: false, error: { code: 'csrf', message: 'Cross-origin request blocked' } },
       { status: 403 }

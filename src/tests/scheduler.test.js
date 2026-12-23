@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InMemoryRepository } from '../lib/sheets/repository.js';
+import { InMemoryRepository } from '../lib/db/repository.js';
 import {
   assignLeadsToCampaign,
   pauseCampaign,

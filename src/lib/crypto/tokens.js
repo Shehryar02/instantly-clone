@@ -18,15 +18,13 @@ export function verifyUnsubscribeToken(token) {
   const sig = token.slice(dot + 1);
   if (!data || !sig) return null;
 
-  let expected;
-  try {
-    expected = crypto.createHmac('sha256', getSecret()).update(data).digest('base64url');
-  } catch {
-    return null;
-  }
+  let secrets;
+  try { secrets = [getSecret(), process.env.UNSUBSCRIBE_PREVIOUS_SECRET].filter(Boolean); } catch { return null; }
   const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expected);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  if (!secrets.some((secret) => {
+    const expected = Buffer.from(crypto.createHmac('sha256', secret).update(data).digest('base64url'));
+    return sigBuf.length === expected.length && crypto.timingSafeEqual(sigBuf, expected);
+  })) return null;
 
   try {
     return JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));

@@ -1,3 +1,6 @@
+import { assertLiveProviderAllowed } from '../runtime-safety.js';
+import { assertOutboundSendingEnabled } from '../campaigns/sending-policy.js';
+import { validateMailHeaders } from './headers.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { google } from 'googleapis';
@@ -18,6 +21,7 @@ function loadOAuthFromFile() {
 }
 
 function createGmailClient(inbox) {
+  assertLiveProviderAllowed();
   const creds = inbox.credentials_json || {};
   const fileCreds = loadOAuthFromFile();
   const clientId =
@@ -34,7 +38,7 @@ function createGmailClient(inbox) {
 
   const oauth2Client = new google.auth.OAuth2(clientId, clientSecret);
   oauth2Client.setCredentials({ refresh_token: refreshToken });
-  return google.gmail({ version: 'v1', auth: oauth2Client });
+  return google.gmail({ version: 'v1', auth: oauth2Client, retry: false });
 }
 
 function encodeBase64Url(str) {
@@ -78,13 +82,16 @@ export async function sendViaGmail({
   references,
   threadId,
   unsubscribeUrl,
+  messageId: suppliedMessageId,
 }) {
+  validateMailHeaders({ inbox, to, subject, inReplyTo, references, threadId, unsubscribeUrl, messageId: suppliedMessageId });
+  assertOutboundSendingEnabled();
   const gmail = createGmailClient(inbox);
   const domain = String(inbox.email || 'gmail.com').split('@')[1] || 'gmail.com';
-  const generatedMessageId = `<${Date.now()}.${crypto.randomBytes(8).toString('hex')}@${domain}>`;
+  const generatedMessageId = suppliedMessageId || `<${Date.now()}.${crypto.randomBytes(8).toString('hex')}@${domain}>`;
   const boundary = `boundary_${crypto.randomBytes(8).toString('hex')}`;
 
-  const fromHeader = inbox.display_name ? `"${inbox.display_name}" <${inbox.email}>` : inbox.email;
+  const fromHeader = inbox.display_name ? `=?UTF-8?B?${Buffer.from(inbox.display_name).toString('base64')}?= <${inbox.email}>` : inbox.email;
   const refsList = Array.isArray(references)
     ? references
     : String(references || '').split(/\s+/).filter(Boolean);
@@ -131,27 +138,12 @@ export async function sendViaGmail({
   const res = await gmail.users.messages.send({
     userId: 'me',
     requestBody,
-  }).catch((err) => {
+  }, { retry: false }).catch((err) => {
     err.attemptedMessageId = generatedMessageId;
     throw err;
   });
 
-  // Fetch actual Message-ID header assigned or retained by Gmail
-  let finalMessageId = generatedMessageId;
-  try {
-    const meta = await gmail.users.messages.get({
-      userId: 'me',
-      id: res.data.id,
-      format: 'metadata',
-      metadataHeaders: ['Message-ID'],
-    });
-    const hdr = meta.data.payload?.headers?.find(
-      (h) => h.name?.toLowerCase() === 'message-id'
-    );
-    if (hdr?.value) finalMessageId = hdr.value;
-  } catch {
-    // Keep generatedMessageId as fallback
-  }
+  const finalMessageId = generatedMessageId;
 
   return {
     messageId: finalMessageId,
@@ -224,6 +216,18 @@ export async function findGmailThreadReply({ inbox, messageId, gmailClient }) {
   });
   if (!list.data.messages?.length) return null;
   return { messageId: list.data.messages[0].id };
+}
+
+export async function testGmailConnection(inbox) {
+  assertLiveProviderAllowed();
+  const gmail = createGmailClient(inbox);
+  const res = await gmail.users.getProfile({ userId: 'me' });
+  return {
+    ok: true,
+    provider: 'gmail_oauth',
+    emailAddress: res.data?.emailAddress || inbox?.email || '',
+    details: 'Gmail OAuth verified',
+  };
 }
 
 export async function findGmailSentMessage({ inbox, messageId, gmailClient }) {

@@ -1,13 +1,16 @@
-import { NextResponse } from 'next/server';
-import { apiFailure } from '@/lib/api/http';
-import { verifyCronAuth } from '@/lib/api/auth';
-import { runSchedulerTick } from '@/lib/campaigns/scheduler';
-import { runReplyBounceWorker } from '@/lib/campaigns/reply-worker';
-import { writeHeartbeat } from '@/lib/campaigns/worker-state';
+import { denyHttpWorker } from '../../../../lib/api/auth.js';
+import { NextResponse } from 'next/server.js';
+import { apiFailure } from '../../../../lib/api/http.js';
+import { verifyCronAuth } from '../../../../lib/api/auth.js';
+import { runSchedulerTick } from '../../../../lib/campaigns/scheduler.js';
+import { runReplyBounceWorker } from '../../../../lib/campaigns/reply-worker.js';
+import { writeHeartbeat } from '../../../../lib/campaigns/worker-state.js';
 
 export const maxDuration = 60;
 
 async function handle(req) {
+  const disabled = denyHttpWorker();
+  if (disabled) return disabled;
   const denied = verifyCronAuth(req);
   if (denied) return denied;
 
@@ -24,5 +27,5 @@ async function handle(req) {
   }
 }
 
-export const GET = handle;
+export function GET() { return NextResponse.json({ ok: false, error: { code: 'method_not_allowed', message: 'Use POST' } }, { status: 405, headers: { Allow: 'POST' } }); }
 export const POST = handle;

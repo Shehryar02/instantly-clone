@@ -1,6 +1,6 @@
-import { withWorkerLock } from './worker-state.js';
+import { withWorkerLock, assertWorkerExecutionAllowed } from './worker-state.js';
 import crypto from 'node:crypto';
-import { getSharedRepository } from '../sheets/repository.js';
+import { getSharedRepository } from '../db/repository.js';
 import { pollInboxMessages, isAuthError } from '../email/transport.js';
 import { evaluateBounceThreshold } from './scheduler.js';
 
@@ -145,17 +145,11 @@ async function replyBounceWorker({
   );
 
   // Lookup helpers for matching incoming messages to campaign_leads
-  const clByMessageId = new Map();
-  const clByThreadId = new Map();
-  for (const cl of campaign_leads) {
-    if (cl.message_id) clByMessageId.set(cl.message_id.trim(), cl);
-    if (cl.thread_id) clByThreadId.set(cl.thread_id.trim(), cl);
-  }
-
+  const clByMessageId = new Map(), clByThreadId = new Map();
+  const add = (map, key, cl) => { if (!key) return; key = key.trim(); if (!map.has(key)) map.set(key, new Map()); map.get(key).set(cl.id, cl); };
+  for (const cl of campaign_leads) { add(clByMessageId, cl.message_id, cl); add(clByThreadId, cl.thread_id, cl); }
   const clById = new Map(campaign_leads.map((cl) => [cl.id, cl]));
-  for (const log of send_log) {
-    if (log.event_type === 'sent' && log.message_id && clById.has(log.campaign_lead_id)) clByMessageId.set(log.message_id.trim(), clById.get(log.campaign_lead_id));
-  }
+  for (const log of send_log) if (log.event_type === 'sent' && clById.has(log.campaign_lead_id)) add(clByMessageId, log.message_id, clById.get(log.campaign_lead_id));
 
   const seenInboundIds = new Set(
     send_log.map((l) => l.message_id).filter(Boolean)
@@ -176,6 +170,7 @@ async function replyBounceWorker({
     unsubscribes: 0,
     autoPausedCampaigns: 0,
     authErrors: 0,
+    ambiguousMatches: 0,
   };
 
   for (const inbox of inboxes) {
@@ -207,40 +202,19 @@ async function replyBounceWorker({
       const classification = classifyIncomingMessage(msg);
 
       // Match campaign_lead via In-Reply-To / References / threadId / email
-      let matchedCl = null;
-      if (msg.inReplyTo && clByMessageId.has(msg.inReplyTo.trim())) {
-        matchedCl = clByMessageId.get(msg.inReplyTo.trim());
+      const candidates = new Map();
+      const refs = [msg.inReplyTo, ...(Array.isArray(msg.references) ? msg.references : []), msg.threadId].filter(Boolean);
+      for (const ref of refs) for (const map of [clByMessageId, clByThreadId]) {
+        for (const cl of map.get(ref.trim())?.values() || []) if (cl.assigned_inbox_id === inbox.id) candidates.set(cl.id, cl);
       }
-      if (!matchedCl && Array.isArray(msg.references)) {
-        for (const ref of msg.references) {
-          if (clByMessageId.has(ref.trim())) {
-            matchedCl = clByMessageId.get(ref.trim());
-            break;
-          }
-          if (clByThreadId.has(ref.trim())) {
-            matchedCl = clByThreadId.get(ref.trim());
-            break;
-          }
+      if (!candidates.size) {
+        const email = String(classification.kind === 'bounce' && classification.bouncedEmail ? classification.bouncedEmail : msg.fromEmail || '').trim().toLowerCase();
+        for (const cl of campaign_leads) {
+          if (String(leadMap.get(cl.lead_id)?.email || '').trim().toLowerCase() === email && cl.assigned_inbox_id === inbox.id && ['pending','in_progress','completed'].includes(cl.status)) candidates.set(cl.id, cl);
         }
       }
-      if (!matchedCl && msg.threadId && clByThreadId.has(msg.threadId.trim())) {
-        matchedCl = clByThreadId.get(msg.threadId.trim());
-      }
-      if (!matchedCl) {
-        const lookupEmail =
-          classification.kind === 'bounce' && classification.bouncedEmail
-            ? classification.bouncedEmail
-            : msg.fromEmail;
-        const matchedLead = leadByEmail.get(String(lookupEmail || '').toLowerCase());
-        if (matchedLead) {
-          matchedCl = campaign_leads.find(
-            (cl) =>
-              cl.lead_id === matchedLead.id &&
-              cl.assigned_inbox_id === inbox.id &&
-              ['pending', 'in_progress', 'completed'].includes(cl.status)
-          );
-        }
-      }
+      if (candidates.size > 1) { stats.ambiguousMatches++; continue; }
+      const matchedCl = candidates.values().next().value;
 
       if (!matchedCl) continue;
       const campaign = campaignMap.get(matchedCl.campaign_id);
@@ -446,6 +420,7 @@ async function replyBounceWorker({
 }
 
 export async function runReplyBounceWorker(options = {}) {
+  assertWorkerExecutionAllowed();
   const repo = options.repo || getSharedRepository();
   return withWorkerLock(repo, () => replyBounceWorker({ ...options, repo }));
 }

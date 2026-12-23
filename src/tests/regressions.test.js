@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InMemoryRepository, SheetsRepository } from '../lib/sheets/repository.js';
+import { InMemoryRepository, DatabaseRepository } from '../lib/db/repository.js';
+import { encryptCredentials, decryptCredentials } from '../lib/crypto/credentials.js';
 import { createCampaign, updateCampaign, launchCampaign, assignLeadsToCampaign, previewLeadAssignment } from '../lib/campaigns/service.js';
 import { runSchedulerTick } from '../lib/campaigns/scheduler.js';
 import { classifyIncomingMessage, runReplyBounceWorker } from '../lib/campaigns/reply-worker.js';
 import { sendWithRetry } from '../lib/email/transport.js';
 import { pollViaGmail } from '../lib/email/gmail.js';
-import { objectToRow, rowToObject, TABLE_DEFINITIONS } from '../lib/sheets/schema.js';
+
 import { isHeartbeatStale } from '../lib/campaigns/worker-state.js';
 
 const now = new Date('2026-12-02T12:00:00Z');
@@ -50,6 +51,7 @@ test('enrollment skip report names the unverified lead and a dry run does not en
 test('step 1 is logged, the follow-up stays on the same thread, and a reply stops later sends', async () => {
   const { repo, campaign } = await setup();
   await launchCampaign(campaign.id, {}, repo);
+  repo.tables.campaign_leads[0].next_send_at = "";
   const payloads = [];
   const sender = async (payload) => {
     payloads.push(payload);
@@ -61,7 +63,7 @@ test('step 1 is logged, the follow-up stays on the same thread, and a reply stop
   assert.ok(lead.next_send_at);
   assert.equal((await repo.getAll('send_log')).filter((row) => row.event_type === 'sent').length, 1);
   const followAt = new Date(lead.next_send_at);
-  await runSchedulerTick({ repo, now: followAt, sender });
+  await runSchedulerTick({ repo, now: followAt, sender, replyLookup: async () => null });
   lead = (await repo.getAll('campaign_leads'))[0];
   assert.equal(lead.current_step, 2);
   assert.equal(payloads[1].inReplyTo, '<1@example.com>');
@@ -125,6 +127,7 @@ test('stop_on_reply false preserves follow-ups without global warm suppression',
 test('parallel scheduler ticks cannot send the same recipient twice', async () => {
   const { repo, campaign } = await setup();
   await launchCampaign(campaign.id, {}, repo);
+  repo.tables.campaign_leads[0].next_send_at = "";
   repo.tables.campaign_leads[0].next_send_at = '';
   let sends = 0;
   let unblock;
@@ -138,7 +141,7 @@ test('parallel scheduler ticks cannot send the same recipient twice', async () =
   assert.equal((await repo.getAll('send_log')).filter((row) => row.event_type === 'sent').length, 1);
 });
 
-test('a timeout is reconciled from Sent or retried once', async () => {
+test('a timeout is reconciled only with positive Sent evidence and is never retransmitted', async () => {
   let sends = 0;
   const result = await sendWithRetry({}, {
     sender: async () => { sends++; throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT', attemptedMessageId: '<m>' }); },
@@ -146,7 +149,7 @@ test('a timeout is reconciled from Sent or retried once', async () => {
   });
   assert.equal(result.ok, false);
   assert.equal(result.uncertain, true);
-  assert.equal(sends, 2);
+  assert.equal(sends, 1);
 
   sends = 0;
   const reconciled = await sendWithRetry({}, {
@@ -157,31 +160,48 @@ test('a timeout is reconciled from Sent or retried once', async () => {
   assert.equal(sends, 1);
 });
 
-test('Sheets email upsert preserves the canonical lead ID and writes literal cell data', async () => {
-  const updates = [];
-  const repo = new SheetsRepository({ sheets: { spreadsheets: { values: { batchUpdate: async (value) => updates.push(value) } } }, spreadsheetId: 'test' });
-  repo.ensureTables = async () => {};
-  repo.headersByTable.leads = ['ID', 'Name', 'Email'];
-  repo.tabNamesByTable.leads = 'Leads';
-  repo.rowIndexByTable.leads = new Map([['original', 2]]);
-  repo.getAll = async () => [{ id: 'original', email: 'lead@example.com' }];
-  await repo.upsertRows('leads', [{ id: 'imported', email: 'lead@example.com', name: '=1+1' }], 'email');
-  assert.deepEqual(updates[0].requestBody.data[0].values[0], ['original', '=1+1', 'lead@example.com']);
-  assert.equal(updates[0].requestBody.valueInputOption, 'RAW');
+test('DatabaseRepository email upsert preserves the canonical lead ID', async () => {
+  const updated = [];
+  const prisma = {
+    lead: {
+      findUnique: async () => ({ id: 'original', email: 'lead@example.com' }),
+      update: async (args) => updated.push(args),
+    },
+  };
+  const repo = new DatabaseRepository({ prisma });
+  await repo._upsertRows('leads', [{ id: 'imported', email: 'LEAD@example.com', name: '=1+1' }], 'email');
+  assert.equal(updated.length, 1);
+  assert.equal(updated[0].where.id, 'original');
+  assert.equal(updated[0].data.email, 'lead@example.com');
+  assert.equal(updated[0].data.name, '=1+1');
 });
 
-test('inbox secrets are encrypted in sheet rows and decrypted on load', () => {
+test('inbox secrets are encrypted on write and decrypted on load', async () => {
   process.env.CREDENTIALS_ENCRYPTION_KEY = '11'.repeat(32);
-  const headers = TABLE_DEFINITIONS.inboxes.columns.map((col) => col.header);
-  const row = objectToRow('inboxes', { id: 'inbox', credentials_json: { smtp_pass: 'secret-password' } }, headers);
-  assert.equal(JSON.stringify(row).includes('secret-password'), false);
-  assert.equal(rowToObject('inboxes', headers, row).credentials_json.smtp_pass, 'secret-password');
+  let stored = null;
+  const prisma = {
+    inbox: {
+      findUnique: async () => null,
+      create: async ({ data }) => { stored = data; },
+      findMany: async () => [stored],
+    },
+    appendJournal: {
+      findUnique: async () => null,
+      create: async () => {},
+    },
+  };
+  const repo = new DatabaseRepository({ prisma });
+  await repo._upsertRows('inboxes', [{ id: 'inbox', email: 'a@example.com', credentials_json: { smtp_pass: 'secret-password' } }]);
+  assert.equal(JSON.stringify(stored).includes('secret-password'), false);
+  const loaded = await repo.getAll('inboxes');
+  assert.equal(loaded[0].credentials_json.smtp_pass, 'secret-password');
   delete process.env.CREDENTIALS_ENCRYPTION_KEY;
 });
 
 test('shared inbox caps use a fixed UTC date across campaign timezones', async () => {
   const { repo, campaign } = await setup();
   await launchCampaign(campaign.id, {}, repo);
+  repo.tables.campaign_leads[0].next_send_at = "";
   const other = structuredClone(repo.tables.campaigns[0]);
   Object.assign(other, { id: 'other', timezone: 'America/Los_Angeles' });
   repo.tables.campaigns[0].timezone = 'Asia/Karachi';
@@ -212,6 +232,7 @@ test('Gmail polling drains all pages before returning a checkpointable result', 
 test('failed send checkpoint cannot cause an automatic duplicate on retry', async () => {
   const { repo, campaign } = await setup();
   await launchCampaign(campaign.id, {}, repo);
+  repo.tables.campaign_leads[0].next_send_at = "";
   repo.tables.campaign_leads[0].next_send_at = '';
   const flush = repo.flushBatch.bind(repo);
   repo.flushBatch = async () => { throw new Error('storage unavailable after delivery'); };
@@ -221,19 +242,56 @@ test('failed send checkpoint cannot cause an automatic duplicate on retry', asyn
   repo.flushBatch = flush;
   await runSchedulerTick({ repo, now, sender });
   assert.equal(sends, 1);
-  assert.equal((await repo.getAll('campaign_leads'))[0].status, 'paused');
+  assert.equal((await repo.getAll('campaign_leads'))[0].status, 'in_progress');
 });
 
-test('sheet deletion clears the complete old tail in the same write, including gaps', async () => {
-  const writes = [];
-  const repo = new SheetsRepository({ sheets: { spreadsheets: { values: { update: async (value) => writes.push(value) } } }, spreadsheetId: 'test' });
-  repo.ensureTables = async () => {};
-  repo.getAll = async () => [{ id: 'keep', email: 'keep@example.com' }, { id: 'remove', email: 'remove@example.com' }];
-  repo.headersByTable.leads = ['ID', 'Email'];
-  repo.tabNamesByTable.leads = 'Leads';
-  repo.rowCountByTable.leads = 4;
-  await repo.deleteWhere('leads', (lead) => lead.id === 'remove');
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0].range, 'Leads!A2:B5');
-  assert.deepEqual(writes[0].requestBody.values, [['keep', 'keep@example.com'], ['', ''], ['', ''], ['', '']]);
+test('DatabaseRepository deleteWhere removes matching records by id', async () => {
+  const deletedArgs = [];
+  const prisma = {
+    lead: {
+      findMany: async () => [{ id: 'keep', email: 'keep@example.com' }, { id: 'remove', email: 'remove@example.com' }],
+      deleteMany: async (args) => { deletedArgs.push(args); return { count: args.where.id.in.length }; },
+    },
+  };
+  const repo = new DatabaseRepository({ prisma });
+  const res = await repo._deleteWhere('leads', (lead) => lead.id === 'remove');
+  assert.equal(res.deleted, 1);
+  assert.deepEqual(deletedArgs[0], { where: { id: { in: ['remove'] } } });
+});
+
+test('xlsx import and export round-trip with patched SheetJS', async (t) => {
+  const XLSX = await import('xlsx');
+  const fsSync = await import('node:fs');
+  XLSX.set_fs(fsSync);
+  const { parseSpreadsheetFile, mapRowsToLeads, downloadSuppressionExcel } = await import('../lib/spreadsheet.js');
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([
+    { Name: 'Alice Smith', Business: 'Acme', Email: 'ALICE@EXAMPLE.COM', Verification: 'Valid' },
+  ]), 'Sheet1');
+  const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+
+  const parsed = await parseSpreadsheetFile({ name: 'leads.xlsx', arrayBuffer: async () => buf });
+  assert.deepEqual(parsed.sheetNames, ['Sheet1']);
+  const mapped = mapRowsToLeads(parsed.sheets.Sheet1.rows, {
+    name: 'Name', business: 'Business', email: 'Email', verification: 'Verification',
+  });
+  assert.equal(mapped.length, 1);
+  assert.equal(mapped[0].email, 'alice@example.com');
+  assert.equal(mapped[0].verification, 'Valid');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'outreach-xlsx-'));
+  t.after(() => fs.rm(tmpDir, { recursive: true, force: true }));
+  const outFile = path.join(tmpDir, 'suppression.xlsx');
+  downloadSuppressionExcel([
+    { email: 'warm@example.com', reason: 'warm_lead', lead_name: 'Warm', created_at: '2026-12-23T00:00:00Z' },
+    { email: 'bounced@example.com', reason: 'bounced', lead_name: 'Bounce', created_at: '2026-12-23T00:00:00Z' },
+  ], { filename: outFile });
+  const exported = XLSX.read(await fs.readFile(outFile), { type: 'buffer' });
+  assert.deepEqual(exported.SheetNames, ['Warm Leads', 'Suppressed Leads']);
+  assert.equal(XLSX.utils.sheet_to_json(exported.Sheets['Warm Leads']).length, 1);
+  assert.equal(XLSX.utils.sheet_to_json(exported.Sheets['Suppressed Leads']).length, 2);
 });

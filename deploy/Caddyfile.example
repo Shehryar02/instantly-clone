@@ -1,0 +1,26 @@
+# Replace the site address before use. Do not put the Next.js port on a public interface.
+# Standard Caddy has no request rate-limit directive. A limit requires an extra module
+# such as caddy-ratelimit, which is not part of this template.
+{
+	admin off
+}
+
+example.com {
+	encode zstd gzip
+	request_body {
+		max_size 2MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		-Server
+	}
+	reverse_proxy 127.0.0.1:3000 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+}

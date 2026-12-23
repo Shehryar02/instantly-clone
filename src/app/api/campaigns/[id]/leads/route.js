@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { apiFailure, readJson } from '@/lib/api/http';
 import { assignSchema } from '@/lib/api/schemas';
 import { assignLeadsToCampaign } from '@/lib/campaigns/service';
-import { getSharedRepository } from '@/lib/sheets/repository';
+import { getSharedRepository } from '@/lib/db/repository';
 
 export async function GET(_req, { params }) {
   try {

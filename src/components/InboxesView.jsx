@@ -49,7 +49,71 @@ export default function InboxesView({ onNotify }) {
   const { pending, run } = useAction(onNotify);
   const [showModal, setShowModal] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [testingId, setTestingId] = useState('');
+  const [testingForm, setTestingForm] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
+
+  const buildCredentialsFromForm = () =>
+    form.provider === 'gmail_oauth'
+      ? {
+          client_id: form.client_id.trim(),
+          client_secret: form.client_secret.trim(),
+          refresh_token: form.refresh_token.trim(),
+        }
+      : {
+          smtp_host: form.smtp_host.trim(),
+          smtp_port: Number(form.smtp_port),
+          smtp_user: form.smtp_user.trim() || form.email.trim(),
+          smtp_pass: form.smtp_pass,
+          imap_host: form.imap_host.trim(),
+          imap_port: Number(form.imap_port),
+          imap_user: form.imap_user.trim() || form.email.trim(),
+          imap_pass: form.imap_pass || form.smtp_pass,
+        };
+
+  const handleTestSavedInbox = async (inbox) => {
+    setTestingId(inbox.id);
+    try {
+      const res = await fetch('/api/inboxes/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: inbox.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(errorText(data, 'Connection test failed'));
+      onNotify?.('ok', `${inbox.email}: ${data.details || 'Connection verified'}`);
+    } catch (err) {
+      onNotify?.('err', err instanceof Error ? err.message : 'Connection test failed');
+    } finally {
+      setTestingId('');
+    }
+  };
+
+  const handleTestFormConnection = async () => {
+    if (!form.email.trim()) {
+      onNotify?.('err', 'Enter an email address before testing connection.');
+      return;
+    }
+    setTestingForm(true);
+    try {
+      const res = await fetch('/api/inboxes/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: form.email.trim(),
+          provider: form.provider,
+          credentials: buildCredentialsFromForm(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(errorText(data, 'Connection test failed'));
+      onNotify?.('ok', `${form.email.trim()}: ${data.details || 'Connection verified'}`);
+    } catch (err) {
+      onNotify?.('err', err instanceof Error ? err.message : 'Connection test failed');
+    } finally {
+      setTestingForm(false);
+    }
+  };
 
   const handleCreate = async (e) => {
     e.preventDefault();
@@ -288,6 +352,15 @@ export default function InboxesView({ onNotify }) {
                       </td>
                       <td className="py-3.5 px-4 text-right">
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            disabled={Boolean(pending) || loading || testingId === inbox.id}
+                            onClick={() => handleTestSavedInbox(inbox)}
+                            title="Test SMTP/IMAP or Gmail connection"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-1.5 text-[11px] font-medium text-[#344054] hover:bg-[#eaecf0] disabled:opacity-50 transition"
+                          >
+                            {testingId === inbox.id ? <RefreshCw className="h-3 w-3 animate-spin" /> : <CheckCircle2 className="h-3 w-3" />}
+                            {testingId === inbox.id ? 'Testing...' : 'Test connection'}
+                          </button>
                           <button
                             disabled={Boolean(pending) || loading}
                             onClick={() => handleToggleStatus(inbox)}
@@ -548,6 +621,14 @@ export default function InboxesView({ onNotify }) {
             </div>
 
             <div className="flex justify-end gap-2 px-6 py-4 border-t border-[#eaecf0] bg-[#f2f4f7]/30">
+              <button
+                type="button"
+                disabled={saving || testingForm}
+                onClick={handleTestFormConnection}
+                className="mr-auto rounded-lg border border-[#eaecf0] bg-[#ffffff] px-4 py-2 text-xs font-medium text-[#344054] hover:bg-[#eaecf0] disabled:opacity-50"
+              >
+                {testingForm ? 'Testing...' : 'Test connection'}
+              </button>
               <button
                 type="button"
                 disabled={saving}

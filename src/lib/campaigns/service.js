@@ -1,6 +1,6 @@
 import { withWorkerLock } from './worker-state.js';
 import crypto from 'node:crypto';
-import { getSharedRepository } from '../sheets/repository.js';
+import { getSharedRepository } from '../db/repository.js';
 import { renderEmailTemplate } from '../template/renderer.js';
 
 const ACTIVE_CAMPAIGN_STATUSES = new Set(['running', 'scheduled']);
@@ -60,7 +60,7 @@ async function createCampaignUnlocked(input, repo = getSharedRepository()) {
     bounce_threshold_pct: Number(input.bounce_threshold_pct ?? 4),
     physical_address: String(input.physical_address || '').trim(),
     unsubscribe_text: String(input.unsubscribe_text || 'Unsubscribe').trim(),
-    include_unsubscribe_footer: input.include_unsubscribe_footer ?? false,
+    include_unsubscribe_footer: input.include_unsubscribe_footer ?? true,
     rr_cursor: 0,
     pause_reason: '',
     created_at: now,
@@ -143,7 +143,7 @@ async function updateCampaignUnlocked(campaignId, patch, repo = getSharedReposit
     include_unsubscribe_footer:
       patch.include_unsubscribe_footer !== undefined
         ? Boolean(patch.include_unsubscribe_footer)
-        : existing.include_unsubscribe_footer ?? false,
+        : existing.include_unsubscribe_footer ?? true,
     updated_at: now,
   };
 

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { apiError, apiFailure, busyResponse, readJson } from '@/lib/api/http';
 import { inboxCreateSchema, inboxPatchSchema } from '@/lib/api/schemas';
-import { getSharedRepository } from '@/lib/sheets/repository';
+import { getSharedRepository } from '@/lib/db/repository';
 
 export async function GET() {
   try {

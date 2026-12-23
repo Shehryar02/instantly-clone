@@ -1,8 +1,10 @@
-import { withWorkerLock, claimDelivery } from './worker-state.js';
+import { withWorkerLock, assertWorkerExecutionAllowed, workerIsStopping } from './worker-state.js';
+import { beginDelivery, transitionDelivery, reconcileDeliveries, commitAcceptedDelivery } from './delivery-state.js';
 import crypto from 'node:crypto';
-import { getSharedRepository } from '../sheets/repository.js';
+import { getSharedRepository } from '../db/repository.js';
 import { renderEmailTemplate } from '../template/renderer.js';
 import { findThreadReply, sendWithRetry } from '../email/transport.js';
+import { outboundSendingEnabled } from './sending-policy.js';
 
 const ACTIVE_LEAD_STATUSES = new Set(['pending', 'in_progress']);
 const TERMINAL_LEAD_STATUSES = new Set([
@@ -133,7 +135,7 @@ export function sentThisHour(inbox, now) {
   return Number(inbox.sent_this_hour || 0);
 }
 
-function inboxHasCapacity(inbox, campaign, now) {
+export function inboxHasCapacity(inbox, campaign, now) {
   const dayKey = inboxDayKey(inbox, now);
   const cap = getEffectiveInboxCap(inbox, campaign, now);
   if (getNormalizedInboxSentToday(inbox, dayKey) >= cap) return false;
@@ -577,8 +579,14 @@ async function schedulerTick({
         }
       }
 
-      const releaseClaim = await claimDelivery(repo, `${campaign.id}:${cl.id}:${nextStepNum}`);
-      if (!releaseClaim) {
+      if (workerIsStopping()) break;
+      if (!outboundSendingEnabled()) {
+        stats.sendingDisabled = true;
+        stats.deferred += 1;
+        break;
+      }
+      const { record: delivery, created } = await beginDelivery(repo, `${campaign.id}:${cl.id}:${step.id || nextStepNum}:${nextStepNum}`, { campaign_lead_id: cl.id, step_number: nextStepNum, inbox_id: chosenInbox.id, legacyKey: `${campaign.id}:${cl.id}:${nextStepNum}` });
+      if (!created) {
         cl.status = 'paused';
         cl.last_error = 'An earlier delivery may have succeeded. Verify the Sent folder before retrying this lead.';
         dirtyCampaignLeads.set(cl.id, cl);
@@ -590,6 +598,7 @@ async function schedulerTick({
       const sendResult = await sendWithRetry(
         {
           inbox: chosenInbox,
+          messageId: delivery.messageId,
           to: leadEmail,
           subject: rendered.subject,
           text: rendered.text,
@@ -607,13 +616,14 @@ async function schedulerTick({
       );
 
       if (!sendResult.ok) {
-        if (sendResult.uncertain || sendResult.isTransient) {
+        await transitionDelivery(repo, delivery, sendResult.uncertain ? 'uncertain' : 'definitively_failed', { retryable: !sendResult.uncertain && sendResult.isTransient, reason: sendResult.error });
+        if (sendResult.uncertain) {
+          chosenInbox.status = 'paused';
+          chosenInbox.pause_reason = 'Uncertain delivery requires reconciliation';
           cl.status = 'paused';
           cl.last_error = sendResult.uncertain
             ? `Delivery uncertain after checking Sent. ${sendResult.error}`
             : `Delivery uncertain; check Sent before retrying. ${sendResult.error}`;
-        } else {
-          await releaseClaim();
         }
         stats.failed += 1;
         chosenInbox.consecutive_errors = Number(chosenInbox.consecutive_errors || 0) + 1;
@@ -630,7 +640,7 @@ async function schedulerTick({
         dirtyInboxes.set(chosenInbox.id, chosenInbox);
 
         cl.error_count = Number(cl.error_count || 0) + 1;
-        cl.last_error = sendResult.error;
+        if (!sendResult.uncertain) cl.last_error = sendResult.error;
         if (cl.error_count >= maxLeadErrors) {
           cl.status = 'paused';
         }
@@ -654,6 +664,7 @@ async function schedulerTick({
         continue;
       }
 
+      sendResult.messageId ||= delivery.messageId;
       // Send succeeded
       stats.sent += 1;
       lastInboxSentMs.set(chosenInbox.id, nowMs);
@@ -700,7 +711,7 @@ async function schedulerTick({
       dirtyCampaignLeads.set(cl.id, cl);
 
       const sentLog = {
-        id: crypto.randomUUID(),
+        id: delivery.id,
         campaign_id: campaign.id,
         campaign_lead_id: cl.id,
         lead_id: lead.id,
@@ -713,34 +724,12 @@ async function schedulerTick({
         error_message: '',
         created_at: nowIso,
       };
-      let logged = false;
-      try {
-        await repo.flushBatch({ appends: { send_log: [sentLog] } });
-        logged = true;
-      } catch {
-        try {
-          await repo.flushBatch({ appends: { send_log: [sentLog] } });
-          logged = true;
-        } catch {
-          logged = false;
-        }
-      }
-      if (!logged) {
-        cl.status = 'paused';
-        cl.last_error = 'Send may have succeeded but the log could not be saved. Check Sent before retrying.';
-        cl.updated_at = nowIso;
-        dirtyCampaignLeads.set(cl.id, cl);
-        stats.failed += 1;
-        continue;
-      }
-      try {
-        await repo.flushBatch({ upserts: { campaign_leads: [cl], inboxes: [chosenInbox] } });
-      } catch {
-        cl.status = 'paused';
-        cl.last_error = 'Sent but progress not saved. Check the log before retrying this lead.';
-        cl.updated_at = nowIso;
-        try { await repo.flushBatch({ upserts: { campaign_leads: [cl] } }); } catch { /* claim stays */ }
-      }
+      // Persist provider acceptance before the first database mutation. A crash before
+      // this fsync leaves a claimed record, which recovery treats as uncertain.
+      await transitionDelivery(repo, delivery, 'accepted', { messageId: sendResult.messageId || delivery.messageId, snapshot: { log: sentLog, enrollment: { ...cl }, inbox: { ...chosenInbox, credentials_json: undefined } } });
+      await commitAcceptedDelivery(repo, delivery, now);
+      dirtyCampaignLeads.delete(cl.id);
+      dirtyInboxes.delete(chosenInbox.id);
 
       send_log.push(sentLog);
     }
@@ -774,5 +763,10 @@ async function schedulerTick({
 
 export async function runSchedulerTick(options = {}) {
   const repo = options.repo || getSharedRepository();
-  return withWorkerLock(repo, () => schedulerTick({ ...options, repo }));
+  assertWorkerExecutionAllowed();
+  return withWorkerLock(repo, async () => {
+    const recovery = await reconcileDeliveries(repo, options.now || new Date());
+    if (recovery.blocked) throw new Error('Accepted delivery reconciliation is blocked; sending is suspended');
+    return schedulerTick({ ...options, repo });
+  });
 }

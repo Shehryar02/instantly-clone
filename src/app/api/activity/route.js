@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { apiFailure } from '@/lib/api/http';
-import { getSharedRepository } from '@/lib/sheets/repository';
+import { getSharedRepository } from '@/lib/db/repository';
 
 export async function GET(req) {
   try {

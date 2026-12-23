@@ -44,15 +44,15 @@ export default function OutreachWorkspacePage() {
   });
 
   const [runningWorker, setRunningWorker] = useState(null);
-  const [workerStatus, setWorkerStatus] = useState({ loading: true, stale: true, heartbeat: null });
+  const [workerStatus, setWorkerStatus] = useState({ loading: true, stale: true, heartbeat: null, manualExecutionEnabled: false, outboundSendingEnabled: true, persistentStateReady: true });
 
   const refreshWorkerStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/workers/status');
       const data = await res.json();
-      setWorkerStatus({ loading: false, stale: Boolean(data.stale), heartbeat: data.heartbeat || null });
+      setWorkerStatus({ loading: false, stale: Boolean(data.stale), heartbeat: data.heartbeat || null, manualExecutionEnabled: Boolean(data.manualExecutionEnabled), outboundSendingEnabled: data.outboundSendingEnabled !== false, persistentStateReady: data.persistentStateReady !== false });
     } catch {
-      setWorkerStatus({ loading: false, stale: true, heartbeat: null });
+      setWorkerStatus({ loading: false, stale: true, heartbeat: null, manualExecutionEnabled: false, outboundSendingEnabled: null, persistentStateReady: false });
     }
   }, []);
 
@@ -65,14 +65,14 @@ export default function OutreachWorkspacePage() {
   const checkSheetsStatus = useCallback(async () => {
     setSheetsStatus((prev) => ({ ...prev, loading: true }));
     try {
-      const res = await fetch('/api/sheets/sync');
+      const res = await fetch('/api/health');
       const data = await res.json();
       setSheetsStatus({
         loading: false,
         connected: Boolean(data.connected),
-        spreadsheetTitle: data.spreadsheetTitle || 'Google Sheet',
+        spreadsheetTitle: data.databaseName || 'PostgreSQL',
         remoteRowCount: data.remoteRowCount || 0,
-        spreadsheetUrl: data.spreadsheetUrl || '',
+        spreadsheetUrl: '',
         error: errorText(data, ''),
       });
     } catch {
@@ -82,7 +82,7 @@ export default function OutreachWorkspacePage() {
         spreadsheetTitle: '',
         remoteRowCount: 0,
         spreadsheetUrl: '',
-        error: 'Unable to check Google Sheets connection.',
+        error: 'Unable to check database connection.',
       });
     }
   }, []);
@@ -100,7 +100,7 @@ export default function OutreachWorkspacePage() {
   }, [activeNav]);
 
   const triggerWorker = async (worker) => {
-    if (runningWorker) return;
+    if (runningWorker || !workerStatus.manualExecutionEnabled) return;
     if (!await confirm({ title: worker === 'scheduler' ? 'Run scheduler now?' : 'Poll inboxes now?', description: worker === 'scheduler' ? 'Eligible running campaigns may send real emails immediately.' : 'Check connected inboxes and update replies, bounces and suppression records.', confirmLabel: worker === 'scheduler' ? 'Run scheduler' : 'Poll inboxes' })) return;
     setRunningWorker(worker);
     try {
@@ -177,16 +177,18 @@ export default function OutreachWorkspacePage() {
             <div className="text-[10px] font-medium uppercase tracking-wider text-[#98a2b3] px-1">
               Workers
             </div>
-            <p className={`px-1 text-[11px] ${workerStatus.stale ? 'text-amber-700' : 'text-emerald-700'}`}>
+            <p className={`px-1 text-[11px] ${workerStatus.stale || workerStatus.outboundSendingEnabled === false ? 'text-amber-700' : 'text-emerald-700'}`}>
               {workerStatus.loading
                 ? 'Checking worker…'
-                : workerStatus.stale
-                  ? 'Worker is not running. Emails will not send.'
+                : workerStatus.outboundSendingEnabled === false
+                  ? 'Outbound sending is disabled.'
+                  : workerStatus.stale
+                  ? 'Heartbeat stale. Check the worker service.'
                   : `Worker live${workerStatus.heartbeat?.scheduler?.sent != null ? ` · last tick sent ${workerStatus.heartbeat.scheduler.sent}` : ''}`}
             </p>
             <button
               onClick={() => triggerWorker('scheduler')}
-              disabled={runningWorker !== null}
+              disabled={runningWorker !== null || !workerStatus.manualExecutionEnabled}
               className="w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[11px] text-[#475467] hover:bg-[#eaecf0]/80 disabled:opacity-50 transition"
             >
               <span className="inline-flex items-center gap-1.5">
@@ -197,7 +199,7 @@ export default function OutreachWorkspacePage() {
             </button>
             <button
               onClick={() => triggerWorker('poll')}
-              disabled={runningWorker !== null}
+              disabled={runningWorker !== null || !workerStatus.manualExecutionEnabled}
               className="w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[11px] text-[#475467] hover:bg-[#eaecf0]/80 disabled:opacity-50 transition"
             >
               <span className="inline-flex items-center gap-1.5">
@@ -210,8 +212,8 @@ export default function OutreachWorkspacePage() {
 
 <details className="worker-settings"><summary>Worker actions</summary>
             <div className="mobile-worker-actions">
-              <button disabled={runningWorker !== null} onClick={() => triggerWorker('scheduler')}><Play size={13} /> Run scheduler</button>
-              <button disabled={runningWorker !== null} onClick={() => triggerWorker('poll')}><Inbox size={13} /> Poll replies</button>
+              <button disabled={runningWorker !== null || !workerStatus.manualExecutionEnabled} onClick={() => triggerWorker('scheduler')}><Play size={13} /> Run scheduler</button>
+              <button disabled={runningWorker !== null || !workerStatus.manualExecutionEnabled} onClick={() => triggerWorker('poll')}><Inbox size={13} /> Poll replies</button>
             </div>
           </details>
           {/* Google Sheets Connection Card */}
@@ -232,7 +234,7 @@ export default function OutreachWorkspacePage() {
                     ? 'Connecting...'
                     : sheetsStatus.connected
                       ? sheetsStatus.spreadsheetTitle
-                      : 'Sheet Disconnected'}
+                      : 'DB Disconnected'}
                 </span>
               </div>
               <div className="flex items-center gap-1 shrink-0">
@@ -269,7 +271,7 @@ export default function OutreachWorkspacePage() {
       <main className="workspace-main flex-1 min-w-0">
         <div className="workspace-topbar">
           <div className="workspace-breadcrumb"><span>Workspace</span><span className="breadcrumb-separator">/</span><strong>{NAV_ITEMS.find((item) => item.id === activeNav)?.label}</strong></div>
-          <span className={`workspace-connection ${sheetsStatus.connected ? 'is-connected' : ''}`}><span />{sheetsStatus.loading ? 'Connecting to Sheets' : sheetsStatus.connected ? 'Google Sheets connected' : 'Sheets disconnected'}</span>
+          <span className={`workspace-connection ${sheetsStatus.connected ? 'is-connected' : ''}`}><span />{sheetsStatus.loading ? 'Connecting to DB' : sheetsStatus.connected ? 'PostgreSQL connected' : 'DB disconnected'}</span>
           <button
             type="button"
             className="text-xs text-[#667085] hover:text-[#182230]"

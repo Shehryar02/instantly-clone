@@ -102,7 +102,7 @@ export default function LeadsView({ onNotify, sheetsStatus, onRefreshSheetsStatu
       } catch { notifyRef.current?.('err', 'Saved leads could not be loaded.'); }
       try {
         if (pending.length && !cancelled) {
-          const saveRes = await fetch('/api/sheets/sync', {
+          const saveRes = await fetch('/api/leads', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ leads: pending }),
@@ -225,11 +225,11 @@ export default function LeadsView({ onNotify, sheetsStatus, onRefreshSheetsStatu
   const saveLeadsList = async (leadsToSync, { confirmSave = false } = {}) => {
     if (!leadsToSync || leadsToSync.length === 0 || isSyncing || isPulling) return false;
     if (transferBusy.current) return false;
-    if (confirmSave && !await confirm({ title: 'Save leads to Google Sheets?', description: `Save ${leadsToSync.length} leads to Google Sheets? Existing contacts with the same email will be updated.`, confirmLabel: 'Save leads' })) return false;
+    if (confirmSave && !await confirm({ title: 'Save leads to database?', description: `Save ${leadsToSync.length} leads to PostgreSQL? Existing contacts with the same email will be updated.`, confirmLabel: 'Save leads' })) return false;
     transferBusy.current = true;
     setIsSyncing(true);
     try {
-      const res = await fetch('/api/sheets/sync', {
+      const res = await fetch('/api/leads', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ leads: leadsToSync }),
@@ -245,7 +245,7 @@ export default function LeadsView({ onNotify, sheetsStatus, onRefreshSheetsStatu
       const parts = [];
       if (data.addedRows > 0) parts.push(`${data.addedRows} added`);
       if (data.updatedRows > 0) parts.push(`${data.updatedRows} updated`);
-      onNotify?.('ok', `Saved to Google Sheets (${parts.join(', ') || `${data.totalSynced} saved`}).`);
+      onNotify?.('ok', `Saved to database (${parts.join(', ') || `${data.totalSynced} saved`}).`);
       dataChanged();
       await onRefreshSheetsStatus?.();
       return true;
@@ -300,7 +300,7 @@ export default function LeadsView({ onNotify, sheetsStatus, onRefreshSheetsStatu
         const localEmails = new Set(unsyncedLocal.map((lead) => String(lead.email || '').toLowerCase()));
         return [...unsyncedLocal, ...remote.filter((lead) => !localEmails.has(String(lead.email || '').toLowerCase()))];
       });
-      onNotify?.('ok', `Loaded ${remote.length} leads from Google Sheets.`);
+      onNotify?.('ok', `Loaded ${remote.length} leads from database.`);
     } catch (err) {
       onNotify?.('err', err instanceof Error ? err.message : 'Unable to load leads');
     } finally {
@@ -481,7 +481,7 @@ export default function LeadsView({ onNotify, sheetsStatus, onRefreshSheetsStatu
         <div>
           <h2 className="text-lg font-semibold text-[#182230]">Leads &amp; Sheet Sync</h2>
           <p className="text-xs text-[#667085] mt-0.5">
-            Add a lead and it is saved to Google Sheets. Mark it Valid before a campaign can email it.
+            Add a lead and it is saved to PostgreSQL. Mark it Valid before a campaign can email it.
           </p>
         </div>
 
@@ -734,7 +734,7 @@ export default function LeadsView({ onNotify, sheetsStatus, onRefreshSheetsStatu
                 <th className="py-3 px-4 font-medium">List</th>
                 <th className="py-3 px-4 font-medium">Verification</th>
                 <th className="py-3 px-4 font-medium">Status</th>
-                <th className="py-3 px-4 font-medium">Google Sheets</th>
+                <th className="py-3 px-4 font-medium">Database</th>
                 <th className="py-3 px-4 font-medium text-right">Actions</th>
               </tr>
             </thead>
@@ -890,7 +890,7 @@ export default function LeadsView({ onNotify, sheetsStatus, onRefreshSheetsStatu
                               <button
                                 onClick={() => saveLeadsList([lead])}
                                 disabled={isSyncing || isPulling || !hasHydrated}
-                                title="Save to Google Sheets"
+                                title="Save to database"
                                 className="p-1.5 rounded text-blue-600 hover:bg-blue-500/10"
                               >
                                 <Send className="h-3.5 w-3.5" />

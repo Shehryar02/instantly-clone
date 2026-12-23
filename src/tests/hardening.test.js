@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { signSession, verifySessionToken } from '../lib/auth/session.js';
+import { handleTestInbox } from '../app/api/inboxes/test/route.js';
+import { hashPassword, signSession, verifyPassword, verifySessionToken } from '../lib/auth/session.js';
+import { handleLogin } from '../app/api/auth/login/route.js';
+import { resetLoginLimits } from '../lib/auth/login-limit.js';
 import { verifyCronAuth } from '../lib/api/auth.js';
 import { getEnv, resetEnvCache } from '../lib/env.js';
 import { classifyIncomingMessage, runReplyBounceWorker } from '../lib/campaigns/reply-worker.js';
 import { inboxDayKey, inboxHourKey, runSchedulerTick } from '../lib/campaigns/scheduler.js';
-import { InMemoryRepository } from '../lib/sheets/repository.js';
+import { InMemoryRepository } from '../lib/db/repository.js';
 import { launchCampaign, resumeCampaign, stopCampaign } from '../lib/campaigns/service.js';
 import { classifyLeadRows } from '../lib/leads/import.js';
 
@@ -17,6 +20,60 @@ test('session cookie rejects a missing or bad token and accepts a signed one', (
   assert.equal(verifySessionToken(''), null);
   assert.equal(verifySessionToken('not-a-token'), null);
   assert.ok(verifySessionToken(signSession()));
+});
+
+test('password hashing uses unique salts and login verifies email + password with rate limiting', async () => {
+  resetLoginLimits();
+  const h1 = hashPassword('correct-horse-battery');
+  const h2 = hashPassword('correct-horse-battery');
+  assert.notEqual(h1, h2);
+  assert.equal(verifyPassword('correct-horse-battery', h1), true);
+  assert.equal(verifyPassword('wrong-password', h1), false);
+
+  const user = { id: 'u1', email: 'admin@example.com', password_hash: h1, role: 'admin' };
+  const findUser = async (email) => (email === user.email ? user : null);
+  const makeReq = (body) => new Request('https://example.com/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  const okRes = await handleLogin(makeReq({ email: 'ADMIN@example.com', password: 'correct-horse-battery' }), { findUser });
+  assert.equal(okRes.status, 200);
+  assert.match(okRes.headers.get('set-cookie') || '', /of_session=/);
+
+  for (let i = 0; i < 5; i++) {
+    const badRes = await handleLogin(makeReq({ email: 'admin@example.com', password: 'wrong' }), { findUser });
+    assert.equal(badRes.status, 401);
+  }
+  const limitedRes = await handleLogin(makeReq({ email: 'admin@example.com', password: 'correct-horse-battery' }), { findUser });
+  assert.equal(limitedRes.status, 429);
+  resetLoginLimits();
+});
+
+test('inbox test connection endpoint verifies saved or unsaved mailbox without sending', async () => {
+  const repo = new InMemoryRepository({
+    inboxes: [{ id: 'i1', email: 'sender@example.com', provider: 'smtp_imap', credentials_json: { smtp_host: 'smtp.example.com' } }],
+  });
+  let tested = null;
+  const tester = async (inbox) => {
+    tested = inbox;
+    return { ok: true, provider: inbox.provider, details: 'SMTP and IMAP verified' };
+  };
+  const savedRes = await handleTestInbox(new Request('https://example.com/api/inboxes/test', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'i1' }),
+  }), { repo, tester });
+  assert.equal(savedRes.status, 200);
+  assert.equal(tested.email, 'sender@example.com');
+
+  const missingRes = await handleTestInbox(new Request('https://example.com/api/inboxes/test', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'missing' }),
+  }), { repo, tester });
+  assert.equal(missingRes.status, 404);
 });
 
 test('cron auth rejects a missing secret and a wrong bearer', () => {

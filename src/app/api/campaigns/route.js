@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { apiFailure, readJson } from '@/lib/api/http';
 import { campaignWriteSchema } from '@/lib/api/schemas';
-import { getSharedRepository } from '@/lib/sheets/repository';
+import { getSharedRepository } from '@/lib/db/repository';
 import { createCampaign } from '@/lib/campaigns/service';
 import { computeCampaignAnalytics } from '@/lib/campaigns/analytics';
 

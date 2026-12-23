@@ -107,6 +107,7 @@ export const previewSchema = z.object({
 }).passthrough();
 
 export const testSendSchema = previewSchema.extend({
+  request_id: z.string().uuid(),
   to_email: z.string().trim().email(),
   inbox_id: z.string().optional(),
   first_subject: z.string().optional(),

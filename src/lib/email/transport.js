@@ -1,11 +1,12 @@
-import { sendViaSmtp, pollViaImap, findImapThreadReply, findImapSentMessage } from './smtp-imap.js';
-import { sendViaGmail, pollViaGmail, findGmailThreadReply, findGmailSentMessage } from './gmail.js';
+import { assertOutboundSendingEnabled } from '../campaigns/sending-policy.js';
+import { sendViaSmtp, pollViaImap, findImapThreadReply, findImapSentMessage, testSmtpImapConnection } from './smtp-imap.js';
+import { sendViaGmail, pollViaGmail, findGmailThreadReply, findGmailSentMessage, testGmailConnection } from './gmail.js';
 
 export function isAuthError(err) {
   if (!err) return false;
   if (err.isAuthError) return true;
   const code = String(err.code || '').toUpperCase();
-  const responseCode = Number(err.responseCode || err.status || 0);
+  const responseCode = Number(err.responseCode || err.response?.status || err.status || err.code || 0);
   const msg = String(err.message || '').toLowerCase();
 
   if (code === 'EAUTH' || responseCode === 535 || responseCode === 401 || responseCode === 403) {
@@ -22,21 +23,14 @@ export function isAuthError(err) {
 
 export function isTransientError(err) {
   if (isAuthError(err)) return false;
-  const code = String(err?.code || '').toUpperCase();
-  const responseCode = Number(err?.responseCode || err?.status || 0);
-  if (
-    ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ESOCKET'].includes(code) ||
-    (responseCode >= 400 && responseCode < 500 && responseCode !== 401 && responseCode !== 403) ||
-    responseCode === 429 ||
-    responseCode >= 500
-  ) {
-    return true;
-  }
-  const msg = String(err?.message || '').toLowerCase();
-  return msg.includes('timeout') || msg.includes('rate limit') || msg.includes('try again');
+  const smtp = Number(err?.responseCode || 0);
+  if (smtp) return smtp >= 400 && smtp < 500;
+  const status = Number(err?.response?.status || err?.status || err?.code || 0);
+  return status === 429 || ['ECONNREFUSED','ENOTFOUND','EAI_AGAIN'].includes(String(err?.code || '').toUpperCase()) || (err?.definitivelyRejected && err?.retryable);
 }
 
 export async function dispatchSend(payload) {
+  assertOutboundSendingEnabled();
   const provider = payload.inbox?.provider || 'smtp_imap';
   if (provider === 'gmail_oauth') {
     return sendViaGmail(payload);
@@ -64,9 +58,22 @@ export async function findSentMessage(payload) {
   return findImapSentMessage(payload);
 }
 
-function isUncertainError(err) {
+export async function testInboxConnection(inbox) {
+  const provider = inbox?.provider || 'smtp_imap';
+  if (provider === 'gmail_oauth') return testGmailConnection(inbox);
+  return testSmtpImapConnection(inbox);
+}
+
+export function isUncertainError(err) {
   const code = String(err?.code || '').toUpperCase();
-  return ['ETIMEDOUT', 'ECONNRESET', 'ESOCKET'].includes(code);
+  if (isAuthError(err)) return false;
+  const smtp = Number(err?.responseCode || 0);
+  const status = Number(err?.response?.status || err?.status || err?.code || 0);
+  // Only explicit protocol rejection or failure before connecting proves non-acceptance.
+  if (err?.definitivelyRejected || ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)) return false;
+  if (['ETIMEDOUT', 'ECONNRESET', 'ESOCKET'].includes(code)) return true;
+  if ((smtp >= 400 && smtp < 600) || [400,401,403,404,413,422,429].includes(status)) return false;
+  return true;
 }
 
 export async function sendWithRetry(
@@ -79,9 +86,10 @@ export async function sendWithRetry(
     sentLookup = findSentMessage,
   } = {}
 ) {
+  assertOutboundSendingEnabled();
   let attempt = 0;
   let lastError = null;
-  let uncertainRetried = false;
+
 
   while (attempt <= maxRetries) {
     try {
@@ -90,7 +98,7 @@ export async function sendWithRetry(
     } catch (err) {
       lastError = err;
       if (isUncertainError(err)) {
-        const messageId = err.attemptedMessageId;
+        const messageId = payload.messageId || err.attemptedMessageId;
         if (sentLookup && messageId) {
           const found = await sentLookup({ ...payload, messageId }).catch(() => null);
           if (found?.messageId) {
@@ -102,11 +110,6 @@ export async function sendWithRetry(
               reconciled: true,
             };
           }
-        }
-        if (!uncertainRetried) {
-          uncertainRetried = true;
-          attempt += 1;
-          continue;
         }
         break;
       }

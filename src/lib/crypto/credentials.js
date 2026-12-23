@@ -1,20 +1,8 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { getEnv } from '../env.js';
 
 function encryptionKey() {
   return Buffer.from(getEnv().CREDENTIALS_ENCRYPTION_KEY, 'hex');
-}
-
-function legacyKey() {
-  try {
-    const file = path.resolve(process.env.WORKER_STATE_DIR || '.runtime', 'credentials.key');
-    const key = fs.readFileSync(file);
-    return key.length === 32 ? key : null;
-  } catch {
-    return null;
-  }
 }
 
 function decryptWith(value, key) {
@@ -32,17 +20,28 @@ export function encryptCredentials(value) {
 }
 
 export function decryptCredentials(value) {
-  if (!value?.encrypted_v1) return value;
-  const keys = [encryptionKey(), legacyKey()].filter(Boolean);
-  let lastError = null;
-  for (const key of keys) {
-    try {
-      return decryptWith(value, key);
-    } catch (error) {
-      lastError = error;
+  if (!value?.encrypted_v1) {
+    if (process.env.CREDENTIALS_ENCRYPTED_ONLY === '1' && value && Object.keys(value).length) {
+      throw new Error('Plaintext inbox credentials rejected by encrypted-only policy');
     }
+    return value;
   }
-  const failed = new Error('Inbox credentials could not be decrypted. CREDENTIALS_ENCRYPTION_KEY does not match the key that encrypted them.');
-  failed.cause = lastError;
-  throw failed;
+  try {
+    return decryptWith(value, encryptionKey());
+  } catch (error) {
+    const failed = new Error('Inbox credentials could not be decrypted. CREDENTIALS_ENCRYPTION_KEY does not match the key that encrypted them.');
+    failed.cause = error;
+    throw failed;
+  }
+}
+
+export function credentialStorageStatus(value) {
+  if (!value || !Object.keys(value).length) return 'empty';
+  if (!value.encrypted_v1) return 'plaintext';
+  try {
+    decryptCredentials(value);
+    return 'encrypted_valid';
+  } catch {
+    return 'encrypted_unreadable';
+  }
 }

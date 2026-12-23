@@ -48,5 +48,15 @@ client_secret*.json
 credentials/
 *.pem
 
-# Durable local worker state and encryption keys
+# Durable local worker state, journals, and backups
 .runtime/
+worker-state/
+backups/
+*.tgz
+*.log
+id_rsa
+id_ed25519
+*.key
+oauth*.json
+token.json
+**/deployment-state.json

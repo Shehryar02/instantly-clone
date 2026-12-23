@@ -1,12 +1,9 @@
 const REQUIRED = [
+  'DATABASE_URL',
   'CRON_SECRET',
   'CREDENTIALS_ENCRYPTION_KEY',
   'UNSUBSCRIBE_SECRET',
   'SESSION_SECRET',
-  'ADMIN_PASSWORD',
-  'GOOGLE_SERVICE_ACCOUNT_EMAIL',
-  'GOOGLE_PRIVATE_KEY',
-  'GOOGLE_SHEETS_SPREADSHEET_ID',
 ];
 
 let cached = null;
@@ -25,14 +22,11 @@ export function getEnv() {
     throw new Error('UNSUBSCRIBE_SECRET must be different from CRON_SECRET');
   }
   cached = {
+    DATABASE_URL: process.env.DATABASE_URL.trim(),
     CRON_SECRET: process.env.CRON_SECRET,
     CREDENTIALS_ENCRYPTION_KEY: encryptionKey,
     UNSUBSCRIBE_SECRET: process.env.UNSUBSCRIBE_SECRET,
     SESSION_SECRET: process.env.SESSION_SECRET,
-    ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
-    GOOGLE_SERVICE_ACCOUNT_EMAIL: process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL.trim(),
-    GOOGLE_PRIVATE_KEY: process.env.GOOGLE_PRIVATE_KEY,
-    GOOGLE_SHEETS_SPREADSHEET_ID: process.env.GOOGLE_SHEETS_SPREADSHEET_ID.trim(),
   };
   return cached;
 }

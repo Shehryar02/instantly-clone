@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { apiFailure, readJson } from '@/lib/api/http';
 import { previewSchema } from '@/lib/api/schemas';
-import { getSharedRepository } from '@/lib/sheets/repository';
+import { getSharedRepository } from '@/lib/db/repository';
 import { renderEmailTemplate } from '@/lib/template/renderer';
 
 export async function POST(req, { params }) {

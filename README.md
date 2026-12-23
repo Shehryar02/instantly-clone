@@ -1,8 +1,8 @@
-# OutreachFlow — Cold-Email Campaign System (Phase 1)
+# OutreachFlow — Cold-Email Campaign System
 
 A Next.js cold-email outreach & automated follow-up platform backed by **Google Sheets** (batched API repository) with support for both **SMTP/IMAP** and **Gmail API (OAuth2)** sender inboxes.
 
-> Phase 1 focuses purely on reliable sending, human-like pacing, follow-up threading, reply/bounce/OOO detection, global suppression, and compliance—with **no open or click tracking**.
+> The platform focuses on reliable sending, human-like pacing, follow-up threading, reply/bounce/OOO detection, global suppression, and compliance—with **no open or click tracking**.
 
 ---
 
@@ -43,7 +43,7 @@ GOOGLE_OAUTH_CLIENT_SECRET=...
 ### 1.3 Google Sheets Setup
 1. Create a Google Spreadsheet and copy its ID from the URL (`https://docs.google.com/spreadsheets/d/<ID>/edit`).
 2. Share the spreadsheet with `GOOGLE_SERVICE_ACCOUNT_EMAIL` as **Editor**.
-3. The batched repository (`src/lib/sheets/client.js`) automatically provisions all 7 tabs and header rows on first access:
+3. The batched repository (`src/lib/sheets/client.js`) automatically provisions the application tabs and header rows on first access:
    - `Leads` (staging + outreach leads, including custom columns)
    - `campaigns`
    - `campaign_steps`
@@ -63,7 +63,7 @@ npm run dev
 npm run build && npm run start
 ```
 
-The workspace requires a password (`ADMIN_PASSWORD`). Sign in at `/login`. The session cookie is httpOnly. External cron still calls the worker routes with `Authorization: Bearer <CRON_SECRET>`. The buttons in the app use the signed-in session and do not ask for the worker key.
+The workspace requires a password (`ADMIN_PASSWORD`). Sign in at `/login`. The session cookie is httpOnly. Standalone production disables HTTP worker triggers. Explicit development/HTTP mode uses `Authorization: Bearer <CRON_SECRET>` for external requests and the admin session for manual buttons.
 
 ### Background Workers (Scheduler + Reply/Bounce Poller)
 Option A — **Standalone Node worker** (runs scheduler every 60s and inbox polling every 120s):
@@ -71,7 +71,7 @@ Option A — **Standalone Node worker** (runs scheduler every 60s and inbox poll
 npm run worker
 ```
 
-Option B — **External Cron / Vercel Cron** (pass `Authorization: Bearer <CRON_SECRET>`):
+Legacy alternative only — **Explicit HTTP mode** (`WORKER_MODE=http`; never run alongside standalone, and not supported on independent serverless filesystems). Pass `Authorization: Bearer <CRON_SECRET>`:
 - Every 1 minute: `POST /api/workers/scheduler`
 - Every 2–5 minutes: `POST /api/workers/inbox-poll`
 
@@ -97,8 +97,8 @@ npm test
 | `/api/campaigns/[id]/resume` | `POST` | Resume paused campaign |
 | `/api/suppression` | `GET`, `POST` | View or manually add entries to the global suppression list |
 | `/api/unsubscribe` | `GET`, `POST` | Signed one-click unsubscribe handler (`List-Unsubscribe-Post`) |
-| `/api/workers/scheduler` | `GET`, `POST` | Trigger one scheduler cycle |
-| `/api/workers/inbox-poll` | `GET`, `POST` | Trigger reply, OOO, bounce, and unsubscribe polling |
+| `/api/workers/scheduler` | `POST` | Development/HTTP mode only: trigger one scheduler cycle |
+| `/api/workers/inbox-poll` | `POST` | Development/HTTP mode only: trigger reply, OOO, bounce, and unsubscribe polling |
 
 ---
 
@@ -145,17 +145,31 @@ Add a `TXT` record at `_dmarc`:
 - **Warm-up Ramp:** Enable `warmup_enabled: true` on new inboxes (`warmup_start_cap: 5`, `warmup_increment_per_day: 3`) and keep campaign `bounce_threshold_pct` at `<= 4%`.
 
 
-## Reliability and deployment settings
+## Phase 2: single-host worker architecture
 
-- Use Node.js 22.15+ (Node.js 24 recommended). `npm run worker` reads `.env` automatically.
-- Set `CREDENTIALS_ENCRYPTION_KEY` to a random 32-byte key encoded as 64 hex characters. There is no development key file. Keep the key outside Google Sheets and back it up separately. Generate with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
-- New and updated inbox credentials use AES-256-GCM encryption. Existing plaintext rows remain readable for migration. Back up the spreadsheet, configure the key, then run `npm run encrypt-inboxes` once to encrypt existing rows. This migration writes to Google Sheets; do not rotate the key without decrypting/re-encrypting existing credentials first.
-- Set `WORKER_STATE_DIR` to durable storage. **Every web/worker instance accessing the same spreadsheet must mount the same shared directory with atomic exclusive-file creation.** Production workers fail closed if this setting is absent. Independent serverless filesystems are unsupported; use a single persistent worker host/shared volume instead. A lock file older than 15 minutes, or one whose process is gone, is cleared automatically.
-- Deploy the web app and one long-lived `npm run worker` process on the same host (or any host that shares `WORKER_STATE_DIR` and the same `.env`). Set every required secret. Cron can still call `POST /api/workers/scheduler` and `POST /api/workers/inbox-poll` with the bearer secret. Do not run a second worker against the same sheet unless it shares that directory.
-- Scheduler and reply polling share an exclusive lock. Successful sends are checkpointed individually. Per-recipient, per-step delivery claims survive restarts; uncertain deliveries pause the lead instead of automatically sending again. Back up this directory and never clear delivery claims as routine maintenance.
-- A process crash leaves a `worker-*.lock` file intentionally. Stop all worker instances, inspect the PID/start time in that file, verify no process is still sending, then remove only that stale lock. Review any paused delivery against the sender's Sent folder before manually changing lead progress. Never remove a delivery claim until the original send has been reconciled.
-- Inbox daily caps reset on UTC boundaries, regardless of campaign timezone. Campaign sending windows retain their configured timezone.
-- Scheduled starts are stored in `scheduled_at`; the scheduler activates them when due. An existing legacy scheduled row without this field must be relaunched with a start time.
-- Pause running campaigns before changing their sequence. Removing a follow-up now removes it from storage. Email steps must remain consecutive.
-- The in-app worker buttons use the signed-in session. External cron uses `CRON_SECRET`. There is no worker-key field in the browser.
-- Lead deletion in Leads & Sheets removes local staging rows only. Use Google Sheets for deleting persisted source leads. Pull preserves unsynced local edits; sync preserves existing server lead IDs.
+Production consists of one Next.js web process and exactly one standalone worker on the **same persistent Linux VM**, using Google Sheets and a shared local filesystem. It does not depend on browser visits. Multiple hosts, ephemeral/serverless workers and independent state directories for the same sheet are unsupported. No deployment or systemd service is included in this phase.
+
+Use Node.js 24, install with `npm ci`, and configure the variable **names** in [.env.example](.env.example). Keep the real `.env` outside source control. Production defaults to `WORKER_MODE=standalone`; use an explicit absolute persistent `WORKER_STATE_DIR` such as `/var/lib/outreachflow`. The web and worker must use the same Unix service account, state path, spreadsheet ID and encryption/signing keys. Temporary directories are rejected. The directory needs exclusive file creation, atomic same-directory rename and working file/directory fsync. Never clear its journals as maintenance.
+
+```sh
+npm run build
+NODE_ENV=production npm start
+# In a separate supervised process on the same host:
+NODE_ENV=production npm run worker
+```
+
+`npm run worker` reads `.env`; the process supervisor must also supply `NODE_ENV=production`. The worker takes a lifetime ownership lock, performs an initial scheduler and inbox poll, then schedules every 60 seconds and polls every 120 seconds. It never overlaps cycles or compensates for downtime with unlimited sends. Campaign windows, verification, suppression, daily/hourly caps, warmup and pacing still apply. SIGINT/SIGTERM stop new work and drain the current operation up to `WORKER_SHUTDOWN_TIMEOUT_MS` (default 30 seconds); forced termination deliberately retains locks and claims.
+
+HTTP scheduler/poll/tick/manual routes are disabled in standalone mode. GET execution returns 405 in every mode. `/api/workers/status` remains authenticated and read-only with respect to application data. The dashboard disables manual buttons in standalone mode. `WORKER_MODE=development` preserves local workflows and is forbidden in production. `WORKER_MODE=http` is an explicit legacy alternative; never use it alongside the standalone runner. Cron secrets belong in headers, never URLs. The Vercel worker schedule was removed.
+
+Delivery states, stable Message-IDs, event IDs and fsynced local journals prevent blind resend after restart. **Exactly-once email delivery is not guaranteed.** A lost acceptance reply or ambiguous Sheets write pauses affected work and can require offline operator evidence. An absent Sent item is not proof of non-delivery. Read [the operations and recovery guide](docs/PHASE2-OPERATIONS.md) before starting production or recovering a stopped process.
+
+`npm run encrypt-inboxes` is now a **read-only dry-run report**, including encrypted-valid/plaintext/unreadable counts. It never prints credentials. No live migration was performed. Only after an offline backup and explicit migration authorization, use `npm run encrypt-inboxes -- --apply --backup-confirmed`; rerun the report, then enable `CREDENTIALS_ENCRYPTED_ONLY=1`. Preserve the existing AES-256-GCM key and any legacy key file needed for decryption; rotating a signing key does not rotate encryption. `UNSUBSCRIBE_PREVIOUS_SECRET` optionally preserves old signed links during unsubscribe-secret rotation. Existing footer choices are preserved; new campaigns default to visible unsubscribe links. GET is a confirmation page; signed form-encoded POST supports one-click unsubscribe.
+
+Production cookies remain Secure, HttpOnly and SameSite=Lax; HTTPS is required. Login ignores forwarding headers by default and uses one shared rate-limit bucket. Only enable `TRUST_PROXY_HEADERS=1` behind a private reverse proxy that strips and replaces client forwarding headers and prevents direct access to Next.js. Restarting the process resets its in-memory login limiter; add proxy-level throttling during deployment.
+
+Back up Sheets, the entire state directory (including delivery/append journals), configuration and encryption keys consistently with **both processes stopped**. Store key backups separately and restrict backup access. Restore the matching state and spreadsheet together. Manual row deletion, sorting and sheet edits while app processes run can invalidate row assumptions; pause/stop the application first. Historical send_log scans remain intact; see the handoff for future indexing/checkpoint proposals.
+
+Automated checks are `npm test`, `npm run lint` and `npm run build`. Tests replace inherited provider configuration with fake values and block outbound sockets/HTTP/fetch. They use injected repositories/transports and temporary filesystem directories. `src/tests/build-safety.js` can be preloaded through `NODE_OPTIONS=--import=<absolute-file-URL>` for a fake-config, outbound-blocked build check with mocked Google Fonts and compiler loopback IPC; never use that preload to deploy a runtime build.
+
+Mailbox connectivity, domain authentication, provider policies/limits, persistent mounts, HTTPS, service supervision and Linux recovery behavior must be verified in the next deployment phase. No cloud resources, production Sheets writes, real email sends or systemd units were created here.

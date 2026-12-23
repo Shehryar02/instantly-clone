@@ -94,7 +94,7 @@ function buildInitialDraft(existingCampaign, existingSteps, inboxes) {
       bounce_threshold_pct: 4,
       physical_address: '',
       unsubscribe_text: 'Unsubscribe',
-      include_unsubscribe_footer: false,
+      include_unsubscribe_footer: true,
     },
     steps: [
       {
@@ -382,6 +382,7 @@ export default function CampaignWizardModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          request_id: crypto.randomUUID(),
           to_email: testEmail.trim(),
           inbox_id: testInboxId || undefined,
           step_number: previewStepNum,
@@ -766,7 +767,7 @@ export default function CampaignWizardModal({
                           {filteredManualLeads.length === 0 ? (
                             <div className="p-4 text-center text-[#98a2b3]">
                               {sheetLeads.length === 0
-                                ? 'No leads found in Google Sheets. Sync leads in the Leads & Sheets tab first.'
+                                ? 'No leads found in database. Import or add leads in the Leads tab first.'
                                 : `No leads match “${leadSearch.trim()}”.`}
                             </div>
                           ) : (

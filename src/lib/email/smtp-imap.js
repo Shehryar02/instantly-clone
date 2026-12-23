@@ -1,3 +1,6 @@
+import { assertLiveProviderAllowed } from '../runtime-safety.js';
+import { assertOutboundSendingEnabled } from '../campaigns/sending-policy.js';
+import { validateMailHeaders } from './headers.js';
 import nodemailer from 'nodemailer';
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
@@ -21,7 +24,10 @@ function buildReferencesHeader(existingRefs = [], inReplyTo = '') {
   return list.join(' ');
 }
 
-export async function sendViaSmtp({ inbox, to, subject, text, html, inReplyTo, references, unsubscribeUrl }) {
+export async function sendViaSmtp({ inbox, to, subject, text, html, inReplyTo, references, unsubscribeUrl, messageId: suppliedMessageId }) {
+  validateMailHeaders({ inbox, to, subject, inReplyTo, references, unsubscribeUrl, messageId: suppliedMessageId });
+  assertOutboundSendingEnabled();
+  assertLiveProviderAllowed();
   const creds = inbox.credentials_json || {};
   const host = creds.smtp_host || creds.smtpHost;
   const port = Number(creds.smtp_port || creds.smtpPort || 587);
@@ -45,7 +51,7 @@ export async function sendViaSmtp({ inbox, to, subject, text, html, inReplyTo, r
     socketTimeout: 20000,
   });
 
-  const messageId = generateMessageId(inbox.email);
+  const messageId = suppliedMessageId || generateMessageId(inbox.email);
   const headers = {};
   if (inReplyTo) headers['In-Reply-To'] = inReplyTo;
   const refsHeader = buildReferencesHeader(references, inReplyTo);
@@ -55,7 +61,7 @@ export async function sendViaSmtp({ inbox, to, subject, text, html, inReplyTo, r
     headers['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click';
   }
 
-  const fromHeader = inbox.display_name ? `"${inbox.display_name}" <${inbox.email}>` : inbox.email;
+  const fromHeader = { name: inbox.display_name || "", address: inbox.email };
 
   const info = await transporter.sendMail({
     from: fromHeader,
@@ -82,6 +88,7 @@ export async function sendViaSmtp({ inbox, to, subject, text, html, inReplyTo, r
  * Returns normalized message summaries for the reply/bounce worker.
  */
 export async function pollViaImap({ inbox, sinceDate }) {
+  assertLiveProviderAllowed();
   const creds = inbox.credentials_json || {};
   const host = creds.imap_host || creds.imapHost;
   const port = Number(creds.imap_port || creds.imapPort || 993);
@@ -95,6 +102,7 @@ export async function pollViaImap({ inbox, sinceDate }) {
     throw err;
   }
 
+  assertLiveProviderAllowed();
   const client = new ImapFlow({
     host,
     port,
@@ -163,6 +171,7 @@ async function withImap(inbox, fn) {
   const user = creds.imap_user || creds.imapUser || inbox.email;
   const pass = creds.imap_pass || creds.imapPass;
   if (!host || !user || !pass) return null;
+  assertLiveProviderAllowed();
   const client = new ImapFlow({ host, port, secure, auth: { user, pass }, logger: false });
   await client.connect();
   try {
@@ -185,6 +194,53 @@ export async function findImapThreadReply({ inbox, messageId }) {
       lock.release();
     }
   });
+}
+
+export async function testSmtpImapConnection(inbox) {
+  assertLiveProviderAllowed();
+  const creds = inbox?.credentials_json || {};
+  const smtpHost = creds.smtp_host || creds.smtpHost;
+  const smtpPort = Number(creds.smtp_port || creds.smtpPort || 587);
+  const smtpSecure = creds.smtp_secure !== undefined ? Boolean(creds.smtp_secure) : smtpPort === 465;
+  const smtpUser = creds.smtp_user || creds.smtpUser || inbox?.email;
+  const smtpPass = creds.smtp_pass || creds.smtpPass;
+
+  if (!smtpHost || !smtpUser || !smtpPass) {
+    throw new Error(`SMTP credentials incomplete for ${inbox?.email || 'inbox'}`);
+  }
+
+  const transporter = nodemailer.createTransport({
+    host: smtpHost,
+    port: smtpPort,
+    secure: smtpSecure,
+    auth: { user: smtpUser, pass: smtpPass },
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 15000,
+  });
+  await transporter.verify();
+
+  const imapHost = creds.imap_host || creds.imapHost;
+  const imapPort = Number(creds.imap_port || creds.imapPort || 993);
+  const imapSecure = creds.imap_secure !== undefined ? Boolean(creds.imap_secure) : imapPort === 993;
+  const imapUser = creds.imap_user || creds.imapUser || inbox?.email;
+  const imapPass = creds.imap_pass || creds.imapPass || smtpPass;
+
+  if (!imapHost || !imapUser || !imapPass) {
+    throw new Error(`IMAP credentials incomplete for ${inbox?.email || 'inbox'}`);
+  }
+
+  const client = new ImapFlow({
+    host: imapHost,
+    port: imapPort,
+    secure: imapSecure,
+    auth: { user: imapUser, pass: imapPass },
+    logger: false,
+  });
+  await client.connect();
+  await client.logout().catch(() => {});
+
+  return { ok: true, provider: 'smtp_imap', details: 'SMTP and IMAP verified' };
 }
 
 export async function findImapSentMessage({ inbox, messageId }) {

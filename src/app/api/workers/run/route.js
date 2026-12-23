@@ -1,15 +1,18 @@
-import { NextResponse } from 'next/server';
+import { denyHttpWorker } from '../../../../lib/api/auth.js';
+import { NextResponse } from 'next/server.js';
 import { z } from 'zod';
-import { apiError, apiFailure, readJson } from '@/lib/api/http';
-import { runSchedulerTick } from '@/lib/campaigns/scheduler';
-import { runReplyBounceWorker } from '@/lib/campaigns/reply-worker';
-import { writeHeartbeat } from '@/lib/campaigns/worker-state';
+import { apiError, apiFailure, readJson } from '../../../../lib/api/http.js';
+import { runSchedulerTick } from '../../../../lib/campaigns/scheduler.js';
+import { runReplyBounceWorker } from '../../../../lib/campaigns/reply-worker.js';
+import { writeHeartbeat } from '../../../../lib/campaigns/worker-state.js';
 
 const bodySchema = z.object({
   worker: z.enum(['scheduler', 'inbox-poll', 'poll']),
 });
 
 export async function POST(req) {
+  const disabled = denyHttpWorker();
+  if (disabled) return disabled;
   try {
     const body = bodySchema.parse(await readJson(req));
     if (body.worker === 'scheduler') {

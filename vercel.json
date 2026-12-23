@@ -1,9 +1,1 @@
-{
-  "schedules": {
-    "worker": {
-      "schedule": "*/15 * * * *",
-      "path": "/api/workers/tick",
-      "requestMethod": "GET"
-    }
-  }
-}
+{}

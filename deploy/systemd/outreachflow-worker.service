@@ -1,0 +1,33 @@
+[Unit]
+Description=OutreachFlow worker
+After=network-online.target postgresql.service outreachflow-web.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=outreachflow
+Group=outreachflow
+WorkingDirectory=/opt/outreachflow
+EnvironmentFile=/etc/outreachflow/outreachflow.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node src/workers/runner.js
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=5
+TimeoutStopSec=45
+KillSignal=SIGTERM
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
