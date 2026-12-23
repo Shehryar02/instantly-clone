@@ -2,10 +2,11 @@ import { withWorkerLock } from './worker-state.js';
 import { beginDelivery, transitionDelivery, commitAcceptedDelivery, listDeliveries } from './delivery-state.js';
 import { inboxHasCapacity } from './scheduler.js';
 import { sendWithRetry } from '../email/transport.js';
-import { assertOutboundSendingEnabled } from './sending-policy.js';
+import { assertOutboundSendingEnabled, assertRecipientAllowed } from './sending-policy.js';
 
 export async function sendTestEmail({ repo, campaign, payload, requestId, sender, now = new Date() }) {
   assertOutboundSendingEnabled();
+  assertRecipientAllowed(payload?.to);
   return withWorkerLock(repo, async () => {
     const inbox = (await repo.getAll('inboxes')).find((row) => row.id === payload.inbox.id);
     if (!inbox || inbox.status !== 'active' || !inboxHasCapacity(inbox, campaign, now)) throw new Error('Test-send inbox is inactive or has reached its sending limit');

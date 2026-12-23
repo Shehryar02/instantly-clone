@@ -259,3 +259,70 @@ test('follow-up does not send when a reply is found or the check throws', async 
   assert.equal(failed.sent, 0);
   assert.equal(sent, 0);
 });
+
+test('SEND_ALLOWLIST blocks non-allowlisted recipients at lowest send functions, test sends, and campaigns', async () => {
+  const { assertRecipientAllowed } = await import('../lib/campaigns/sending-policy.js');
+  const { sendViaSmtp } = await import('../lib/email/smtp-imap.js');
+  const { sendViaGmail } = await import('../lib/email/gmail.js');
+  const { dispatchSend, sendWithRetry } = await import('../lib/email/transport.js');
+  const { sendTestEmail } = await import('../lib/campaigns/test-send.js');
+
+  process.env.SEND_ALLOWLIST = 'allowed1@example.com, Allowed2@Example.com ';
+  try {
+    assert.doesNotThrow(() => assertRecipientAllowed('ALLOWED1@example.com'));
+    assert.doesNotThrow(() => assertRecipientAllowed('Name <allowed2@example.com>'));
+    assert.throws(() => assertRecipientAllowed('blocked@example.com'), /SEND_ALLOWLIST/);
+
+    await assert.rejects(
+      sendViaSmtp({ inbox: { email: 'sender@example.com' }, to: 'blocked@example.com', subject: 'Hi', text: 'Hi', html: 'Hi' }),
+      /SEND_ALLOWLIST/
+    );
+    await assert.rejects(
+      sendViaGmail({ inbox: { email: 'sender@example.com' }, to: 'blocked@example.com', subject: 'Hi', text: 'Hi', html: 'Hi' }),
+      /SEND_ALLOWLIST/
+    );
+    await assert.rejects(
+      dispatchSend({ inbox: { email: 'sender@example.com' }, to: 'blocked@example.com', subject: 'Hi' }),
+      /SEND_ALLOWLIST/
+    );
+    let sends = 0;
+    const blockedRes = await sendWithRetry(
+      { to: 'blocked@example.com', subject: 'Hi' },
+      { sender: async () => { sends += 1; return { messageId: '<x>' }; } }
+    );
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.uncertain, false);
+    assert.match(blockedRes.error, /SEND_ALLOWLIST/);
+    assert.equal(sends, 0);
+
+    const now = new Date('2026-12-02T15:00:00.000Z');
+    const seed = sendingCampaign({ hourly_cap: 10, daily_cap: 30 });
+    seed.leads = [
+      { id: 'lead-1', email: 'blocked@example.com', verification: 'Valid' },
+      { id: 'lead-2', email: 'allowed1@example.com', verification: 'Valid' },
+    ];
+    seed.campaign_leads = [
+      { id: 'cl-1', campaign_id: 'camp-1', lead_id: 'lead-1', status: 'pending', current_step: 0, next_send_at: now.toISOString() },
+      { id: 'cl-2', campaign_id: 'camp-1', lead_id: 'lead-2', status: 'pending', current_step: 0, next_send_at: now.toISOString() },
+    ];
+    const repo = new InMemoryRepository(seed);
+    await assert.rejects(
+      sendTestEmail({ repo, campaign: seed.campaigns[0], payload: { inbox: seed.inboxes[0], to: 'blocked@example.com', subject: 'Test' }, requestId: 'req-blocked', now, sender: async () => { sends += 1; return { messageId: '<t>' }; } }),
+      /SEND_ALLOWLIST/
+    );
+    assert.equal(sends, 0);
+
+    const sentTo = [];
+    const res = await runSchedulerTick({
+      repo,
+      now,
+      sender: async (p) => { sentTo.push(p.to); return { messageId: `<${p.to}>` }; },
+      rng: () => 0,
+    });
+    assert.equal(res.sent, 1);
+    assert.equal(res.failed, 1);
+    assert.deepEqual(sentTo, ['allowed1@example.com']);
+  } finally {
+    delete process.env.SEND_ALLOWLIST;
+  }
+});

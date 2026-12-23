@@ -1,4 +1,4 @@
-import { assertOutboundSendingEnabled } from '../campaigns/sending-policy.js';
+import { assertOutboundSendingEnabled, assertRecipientAllowed } from '../campaigns/sending-policy.js';
 import { sendViaSmtp, pollViaImap, findImapThreadReply, findImapSentMessage, testSmtpImapConnection } from './smtp-imap.js';
 import { sendViaGmail, pollViaGmail, findGmailThreadReply, findGmailSentMessage, testGmailConnection } from './gmail.js';
 
@@ -31,6 +31,7 @@ export function isTransientError(err) {
 
 export async function dispatchSend(payload) {
   assertOutboundSendingEnabled();
+  assertRecipientAllowed(payload?.to);
   const provider = payload.inbox?.provider || 'smtp_imap';
   if (provider === 'gmail_oauth') {
     return sendViaGmail(payload);
@@ -93,6 +94,7 @@ export async function sendWithRetry(
 
   while (attempt <= maxRetries) {
     try {
+      assertRecipientAllowed(payload?.to);
       const result = await sender(payload);
       return { ok: true, ...result, attempts: attempt + 1 };
     } catch (err) {

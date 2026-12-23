@@ -1,5 +1,5 @@
 import { assertLiveProviderAllowed } from '../runtime-safety.js';
-import { assertOutboundSendingEnabled } from '../campaigns/sending-policy.js';
+import { assertOutboundSendingEnabled, assertRecipientAllowed } from '../campaigns/sending-policy.js';
 import { validateMailHeaders } from './headers.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -86,6 +86,7 @@ export async function sendViaGmail({
 }) {
   validateMailHeaders({ inbox, to, subject, inReplyTo, references, threadId, unsubscribeUrl, messageId: suppliedMessageId });
   assertOutboundSendingEnabled();
+  assertRecipientAllowed(to);
   const gmail = createGmailClient(inbox);
   const domain = String(inbox.email || 'gmail.com').split('@')[1] || 'gmail.com';
   const generatedMessageId = suppliedMessageId || `<${Date.now()}.${crypto.randomBytes(8).toString('hex')}@${domain}>`;

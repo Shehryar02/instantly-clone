@@ -265,8 +265,14 @@ test('strict credential reads reject plaintext and dry-run report prints counts 
 });
 
 test('arbitrary forwarding headers do not bypass login rate limiting', () => {
-  const request = new Request('https://example.com', { headers: { 'x-forwarded-for': '1.2.3.4', 'x-real-ip': '5.6.7.8' } });
-  assert.equal(clientIp(request), 'shared-client');
+  const prev = process.env.TRUST_PROXY_HEADERS;
+  delete process.env.TRUST_PROXY_HEADERS;
+  try {
+    const request = new Request('https://example.com', { headers: { 'x-forwarded-for': '1.2.3.4', 'x-real-ip': '5.6.7.8' } });
+    assert.equal(clientIp(request), 'shared-client');
+  } finally {
+    if (prev !== undefined) process.env.TRUST_PROXY_HEADERS = prev;
+  }
 });
 
 test('lost enrollment update response blocks automatic rewrite until positively reconciled', async () => {

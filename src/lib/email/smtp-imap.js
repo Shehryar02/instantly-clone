@@ -1,5 +1,5 @@
 import { assertLiveProviderAllowed } from '../runtime-safety.js';
-import { assertOutboundSendingEnabled } from '../campaigns/sending-policy.js';
+import { assertOutboundSendingEnabled, assertRecipientAllowed } from '../campaigns/sending-policy.js';
 import { validateMailHeaders } from './headers.js';
 import nodemailer from 'nodemailer';
 import { ImapFlow } from 'imapflow';
@@ -27,6 +27,7 @@ function buildReferencesHeader(existingRefs = [], inReplyTo = '') {
 export async function sendViaSmtp({ inbox, to, subject, text, html, inReplyTo, references, unsubscribeUrl, messageId: suppliedMessageId }) {
   validateMailHeaders({ inbox, to, subject, inReplyTo, references, unsubscribeUrl, messageId: suppliedMessageId });
   assertOutboundSendingEnabled();
+  assertRecipientAllowed(to);
   assertLiveProviderAllowed();
   const creds = inbox.credentials_json || {};
   const host = creds.smtp_host || creds.smtpHost;
