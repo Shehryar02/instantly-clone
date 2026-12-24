@@ -51,31 +51,31 @@ export default function ConfirmationProvider({ children }) {
       {children}
       <Dialog.Root open={Boolean(question)} onOpenChange={(open) => { if (!open) settle(false); }}>
         <Dialog.Portal>
-          <Dialog.Overlay className="of-overlay fixed inset-0 z-[60] bg-[#0b1220]/50 backdrop-blur-[2px]" />
+          <Dialog.Overlay className="of-overlay fixed top-0 right-0 bottom-0 left-0 z-[60] bg-[#0b1220]/45 backdrop-blur-[4px]" />
           <Dialog.Content
             role="alertdialog"
             onOpenAutoFocus={(e) => {
               e.preventDefault();
               cancelBtnRef.current?.focus();
             }}
-            className="of-modal-content fixed inset-x-0 bottom-0 top-auto z-[60] w-full rounded-t-[16px] border-t border-[#e2e8f0] bg-white p-6 text-[#0f172a] shadow-[0_24px_64px_rgba(11,18,32,0.24)] focus:outline-none sm:inset-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100vw-32px)] sm:max-w-[400px] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-[16px] sm:border"
+            className="of-modal-content fixed left-0 right-0 bottom-0 top-auto z-[60] w-full rounded-t-[20px] bg-white p-6 text-[#0f172a] shadow-[0_24px_48px_-12px_rgba(11,18,32,0.24),0_0_0_1px_rgba(15,23,42,0.06)] focus:outline-none sm:right-auto sm:bottom-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100vw-32px)] sm:max-w-[400px] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-[18px]"
           >
             <div
-              className={`mb-4 inline-flex h-10 w-10 items-center justify-center rounded-[10px] border ${
+              className={`mb-4 inline-flex h-10 w-10 items-center justify-center rounded-full ${
                 question?.danger
-                  ? 'border-[#fecdd3] bg-[#fff1f2] text-[#be123c]'
-                  : 'border-[#c7d7fe] bg-[#eff4ff] text-[#155eef]'
+                  ? 'bg-[#fff1f2] text-[#be123c]'
+                  : 'bg-[#eff4ff] text-[#155eef]'
               }`}
             >
               <Icon className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
             </div>
 
-            <Dialog.Title className="font-[family-name:var(--font-heading)] text-[18px] font-semibold leading-6 text-[#0f172a]">
+            <Dialog.Title className="font-[family-name:var(--font-heading)] text-[17px] font-semibold tracking-[-0.015em] leading-6 text-[#0f172a]">
               {question?.title}
             </Dialog.Title>
 
             {question?.description ? (
-              <Dialog.Description className="mt-2 text-[14px] leading-6 text-[#475569]">
+              <Dialog.Description className="mt-1.5 text-[14px] leading-6 text-[#64748b]">
                 {question.description}
               </Dialog.Description>
             ) : null}
