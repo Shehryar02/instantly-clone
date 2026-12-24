@@ -3,7 +3,6 @@ import Link from 'next/link';
 import { ArrowRight, Check, ChevronDown } from 'lucide-react';
 import SiteHeader from '@/components/SiteHeader';
 import SiteFooter from '@/components/SiteFooter';
-import LandingProductPreview from '@/components/LandingProductPreview';
 import {
   buildPageMetadata,
   organizationSchema,
@@ -183,17 +182,150 @@ export default function LandingPage() {
           </div>
         </section>
 
-        {/* 2. Full-Width Tabbed Product Preview */}
+        {/* 2. Bento Layout — Real Cropped UI Tiles */}
         <section id="preview" className="of-section scroll-mt-20 border-b border-[#e2e8f0] bg-[#f8fafc]">
           <div className="of-container space-y-10">
-            <div className="max-w-2xl space-y-4">
-              <h2 className="of-h2">One workspace for sequences, leads, inboxes, and suppression</h2>
-              <p className="of-body">
-                Switch between the four core views to see how campaigns, imported lists, sender caps, and global suppression rules work together.
-              </p>
+            <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+              <div className="max-w-2xl space-y-3">
+                <h2 className="of-h2">Inside the OutreachFlow workspace</h2>
+                <p className="of-body">
+                  Every view is built around real sending state—campaigns, threaded steps, mailbox limits, and global suppression.
+                </p>
+              </div>
+              <p className="of-small">Illustrative UI with sample data</p>
             </div>
 
-            <LandingProductPreview />
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              {/* Large primary bento tile */}
+              <Link
+                href="/features"
+                className="group lg:col-span-7 lg:row-span-2 flex flex-col justify-between overflow-hidden rounded-[12px] border border-[#e2e8f0] bg-white p-6 sm:p-7 shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#94a3b8] transition-colors"
+              >
+                <div className="space-y-2 max-w-lg">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="of-h3">Campaign overview &amp; real outcomes</h3>
+                    <ArrowRight className="h-4 w-4 shrink-0 text-[#155eef]" strokeWidth={1.75} aria-hidden="true" />
+                  </div>
+                  <p className="of-small text-[#334155] leading-6">
+                    Track running, scheduled, and paused sequences with real counts for sends, replies, bounces, and unsubscribes—never vanity open rates.
+                  </p>
+                </div>
+                <div className="mt-6 overflow-hidden rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc]">
+                  <Image
+                    src="/images/screenshots/outreachflow-campaigns-dashboard.png"
+                    alt="Cropped view of the OutreachFlow Campaigns dashboard with sample sent, reply, bounce, and unsubscribe counts"
+                    width={1200}
+                    height={740}
+                    sizes="(max-width: 1024px) 100vw, 680px"
+                    className="block h-[260px] sm:h-[360px] w-full object-cover object-left-top"
+                  />
+                </div>
+              </Link>
+
+              {/* Smaller right tile 1 */}
+              <Link
+                href="/features/email-follow-ups"
+                className="group lg:col-span-5 flex flex-col justify-between overflow-hidden rounded-[12px] border border-[#e2e8f0] bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#94a3b8] transition-colors"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="of-h3">Same-thread follow-ups</h3>
+                    <ArrowRight className="h-4 w-4 shrink-0 text-[#155eef]" strokeWidth={1.75} aria-hidden="true" />
+                  </div>
+                  <p className="of-small text-[#334155]">
+                    Fallback variables, spintax, and live rendered preview beside the editor.
+                  </p>
+                </div>
+                <div className="mt-4 overflow-hidden rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc]">
+                  <Image
+                    src="/images/screenshots/outreachflow-follow-up-sequence-builder.png"
+                    alt="Cropped view of the OutreachFlow sequence builder with template variables and rendered preview"
+                    width={1200}
+                    height={740}
+                    sizes="(max-width: 1024px) 100vw, 480px"
+                    className="block h-[156px] w-full object-cover object-top"
+                  />
+                </div>
+              </Link>
+
+              {/* Smaller right tile 2 */}
+              <Link
+                href="/features/multiple-inboxes"
+                className="group lg:col-span-5 flex flex-col justify-between overflow-hidden rounded-[12px] border border-[#e2e8f0] bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#94a3b8] transition-colors"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="of-h3">Mailbox rotation &amp; caps</h3>
+                    <ArrowRight className="h-4 w-4 shrink-0 text-[#155eef]" strokeWidth={1.75} aria-hidden="true" />
+                  </div>
+                  <p className="of-small text-[#334155]">
+                    SMTP/IMAP and Gmail OAuth2 limits with gradual daily send-cap ramps.
+                  </p>
+                </div>
+                <div className="mt-4 overflow-hidden rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc]">
+                  <Image
+                    src="/images/screenshots/outreachflow-inbox-rotation-limits.png"
+                    alt="Cropped view of OutreachFlow Sender Inboxes showing daily cap progress bars and connection tests"
+                    width={1200}
+                    height={740}
+                    sizes="(max-width: 1024px) 100vw, 480px"
+                    className="block h-[156px] w-full object-cover object-top"
+                  />
+                </div>
+              </Link>
+
+              {/* Bottom tile 1 */}
+              <Link
+                href="/features/reply-detection"
+                className="group lg:col-span-6 flex flex-col justify-between overflow-hidden rounded-[12px] border border-[#e2e8f0] bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#94a3b8] transition-colors"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="of-h3">Reply, bounce &amp; global suppression</h3>
+                    <ArrowRight className="h-4 w-4 shrink-0 text-[#155eef]" strokeWidth={1.75} aria-hidden="true" />
+                  </div>
+                  <p className="of-small text-[#334155]">
+                    Background polling stops follow-ups on human replies and suppresses hard bounces and unsubscribes globally.
+                  </p>
+                </div>
+                <div className="mt-4 overflow-hidden rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc]">
+                  <Image
+                    src="/images/screenshots/outreachflow-reply-suppression-list.png"
+                    alt="Cropped view of OutreachFlow Global Suppression List with warm lead, hard bounce, and unsubscribe badges"
+                    width={1200}
+                    height={740}
+                    sizes="(max-width: 1024px) 100vw, 580px"
+                    className="block h-[180px] w-full object-cover object-top"
+                  />
+                </div>
+              </Link>
+
+              {/* Bottom tile 2 */}
+              <Link
+                href="/how-it-works"
+                className="group lg:col-span-6 flex flex-col justify-between overflow-hidden rounded-[12px] border border-[#e2e8f0] bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-[#94a3b8] transition-colors"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="of-h3">Lead imports &amp; deduplication</h3>
+                    <ArrowRight className="h-4 w-4 shrink-0 text-[#155eef]" strokeWidth={1.75} aria-hidden="true" />
+                  </div>
+                  <p className="of-small text-[#334155]">
+                    Map CSV or Excel columns, filter by verification status, and preview skipped rows before enrolling.
+                  </p>
+                </div>
+                <div className="mt-4 overflow-hidden rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc]">
+                  <Image
+                    src="/images/screenshots/outreachflow-leads-import-deduplication.png"
+                    alt="Cropped view of OutreachFlow Leads view showing imported contacts, companies, lists, and verification badges"
+                    width={1200}
+                    height={740}
+                    sizes="(max-width: 1024px) 100vw, 580px"
+                    className="block h-[180px] w-full object-cover object-top"
+                  />
+                </div>
+              </Link>
+            </div>
           </div>
         </section>
 

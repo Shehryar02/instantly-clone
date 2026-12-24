@@ -1,5 +1,4 @@
 import ConfirmationProvider from '@/components/ConfirmationProvider';
-import NotificationToaster from '@/components/NotificationToaster';
 
 export const metadata = {
   title: 'Workspace',
@@ -16,10 +15,5 @@ export const metadata = {
 };
 
 export default function DashboardLayout({ children }) {
-  return (
-    <ConfirmationProvider>
-      {children}
-      <NotificationToaster />
-    </ConfirmationProvider>
-  );
+  return <ConfirmationProvider>{children}</ConfirmationProvider>;
 }

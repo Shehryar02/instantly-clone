@@ -1,21 +1,29 @@
 'use client';
-import { useConfirm } from './ConfirmationProvider';
+
+import React, { useMemo, useState } from 'react';
+import { Download, Plus, RefreshCw, ShieldBan, Trash2 } from 'lucide-react';
+import { useConfirm } from '@/components/ConfirmationProvider';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
-import useResource, { useAction, dataChanged } from './useResource';
-import RequestError from './RequestError';
-
-import React, { useState, useMemo } from 'react';
-import { ShieldBan, Plus, RefreshCw, Search, Download, Trash2, Flame } from 'lucide-react';
+import useResource, { dataChanged, useAction } from '@/components/useResource';
 import { downloadSuppressionExcel } from '@/lib/spreadsheet';
+import RequestError from '@/components/RequestError';
+import PageHeader from '@/components/ui/PageHeader';
+import Button from '@/components/ui/Button';
+import Badge from '@/components/ui/Badge';
+import Tabs from '@/components/ui/Tabs';
+import DataTable from '@/components/ui/DataTable';
+import EmptyState from '@/components/ui/EmptyState';
+import { Field, Input, Select } from '@/components/ui/FormControls';
+import { TableSkeleton } from '@/components/ui/Skeleton';
+import { runWithToast } from '@/components/ui/Toast';
 
-const FILTER_TABS = [
-  { key: 'ALL', label: 'All' },
-  { key: 'warm_lead', label: 'Warm Leads' },
-  { key: 'bounced', label: 'Bounced' },
-  { key: 'unsubscribed', label: 'Unsubscribed' },
-  { key: 'negative_reply', label: 'Negative Reply' },
-  { key: 'manual', label: 'Manual' },
-];
+const REASON_META = {
+  warm_lead: { label: 'Warm Lead', tone: 'green' },
+  bounced: { label: 'Bounced', tone: 'rose' },
+  unsubscribed: { label: 'Unsubscribed', tone: 'amber' },
+  negative_reply: { label: 'Negative Reply', tone: 'rose' },
+  manual: { label: 'Manual', tone: 'neutral' },
+};
 
 export default function SuppressionView({ onNotify }) {
   const confirm = useConfirm();
@@ -24,53 +32,78 @@ export default function SuppressionView({ onNotify }) {
   const [search, setSearch] = useState('');
   const [reasonFilter, setReasonFilter] = useState('ALL');
   const [email, setEmail] = useState('');
+  const [emailError, setEmailError] = useState('');
   const [reason, setReason] = useState('manual');
   const [details, setDetails] = useState('');
   const [adding, setAdding] = useState(false);
 
   const handleAdd = async (e) => {
     e.preventDefault();
-    if (!email.trim()) return;
-    if (!await confirm({ title: 'Suppress this email?', description: `${email} will be blocked from future outreach campaigns.`, confirmLabel: 'Suppress email' })) return;
-    setAdding(true);
-    return run('handleAdd', async () => {
-    try {
-      const res = await fetch('/api/suppression', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, reason, details }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(errorText(data, 'Failed to add email'));
-      onNotify?.(
-        'ok',
-        data.already_suppressed ? `${email} is already suppressed.` : `Added ${email} to suppression list.`
-      );
-      setEmail('');
-      setDetails('');
-      dataChanged();
-    } catch (err) {
-      onNotify?.('err', err instanceof Error ? err.message : 'Error adding suppression entry');
-    } finally {
-      setAdding(false);
+    const cleaned = email.trim();
+    if (!cleaned || !cleaned.includes('@')) {
+      setEmailError('Enter a valid email address.');
+      return;
     }
+    setEmailError('');
+
+    const approved = await confirm({
+      title: 'Suppress this email?',
+      description: `${cleaned} will be blocked from all future outreach campaigns and test sends.`,
+      confirmLabel: 'Suppress email',
+    });
+    if (!approved) return;
+
+    setAdding(true);
+    return run('add-suppression', async () => {
+      try {
+        await runWithToast(
+          'Adding to suppression list…',
+          async () => {
+            const res = await fetch('/api/suppression', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ email: cleaned, reason, details }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(errorText(data, 'Could not add email to suppression list.'));
+            setEmail('');
+            setDetails('');
+            dataChanged();
+            return data;
+          },
+          (data) =>
+            data.already_suppressed
+              ? `${cleaned} is already suppressed.`
+              : `Added ${cleaned} to the suppression list.`
+        );
+      } finally {
+        setAdding(false);
+      }
     });
   };
 
   const handleRemove = async (item) => {
-    if (!await confirm({ title: 'Remove from suppression?', description: `${item.email} will become eligible for future outreach again. Confirm that this recipient may be contacted.`, confirmLabel: 'Remove suppression', danger: true })) return;
-    return run('handleRemove', async () => {
-    try {
-      const res = await fetch(`/api/suppression?id=${encodeURIComponent(item.id)}`, {
-        method: 'DELETE',
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(errorText(data, 'Failed to remove entry'));
-      onNotify?.('ok', `Removed ${item.email} from suppression list.`);
-      dataChanged();
-    } catch (err) {
-      onNotify?.('err', err instanceof Error ? err.message : 'Error removing entry');
-    }
+    const approved = await confirm({
+      title: 'Remove from suppression?',
+      description: `${item.email} will become eligible for future outreach again. Confirm that this recipient may be contacted.`,
+      confirmLabel: 'Remove suppression',
+      danger: true,
+    });
+    if (!approved) return;
+
+    return run(`remove:${item.id}`, async () => {
+      await runWithToast(
+        'Removing entry…',
+        async () => {
+          const res = await fetch(`/api/suppression?id=${encodeURIComponent(item.id)}`, {
+            method: 'DELETE',
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(errorText(data, 'Could not remove suppression entry.'));
+          dataChanged();
+        },
+        `Removed ${item.email} from suppression.`
+      );
     });
   };
 
@@ -98,242 +131,196 @@ export default function SuppressionView({ onNotify }) {
     });
   }, [list, search, reasonFilter]);
 
-  const warmLeads = useMemo(() => list.filter((item) => item.reason === 'warm_lead'), [list]);
+  const tabs = [
+    { value: 'ALL', label: 'All', count: counts.ALL || 0 },
+    { value: 'warm_lead', label: 'Warm Leads', count: counts.warm_lead || 0 },
+    { value: 'bounced', label: 'Bounced', count: counts.bounced || 0 },
+    { value: 'unsubscribed', label: 'Unsubscribed', count: counts.unsubscribed || 0 },
+    { value: 'negative_reply', label: 'Negative Reply', count: counts.negative_reply || 0 },
+    { value: 'manual', label: 'Manual', count: counts.manual || 0 },
+  ];
 
-  const handleExportFilteredExcel = () => {
-    if (filtered.length === 0) return;
-    const date = new Date().toISOString().slice(0, 10);
-    const prefix = reasonFilter === 'ALL' ? 'suppression-leads' : `${reasonFilter}-leads`;
-    downloadSuppressionExcel(filtered, {
-      filename: `${prefix}-${date}.xlsx`,
-      splitWarmSheet: reasonFilter === 'ALL',
-    });
-  };
-
-  const handleExportWarmExcel = () => {
-    if (warmLeads.length === 0) return;
-    const date = new Date().toISOString().slice(0, 10);
-    downloadSuppressionExcel(warmLeads, {
-      filename: `warm-leads-${date}.xlsx`,
-      splitWarmSheet: false,
-    });
-  };
-
-  const reasonBadge = (r) => {
-    switch (r) {
-      case 'warm_lead':
-        return {
-          cls: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/25',
-          label: 'Warm Lead',
-        };
-      case 'bounced':
-        return {
-          cls: 'bg-rose-500/10 text-rose-600 border-rose-500/20',
-          label: 'Bounced',
-        };
-      case 'unsubscribed':
-        return {
-          cls: 'bg-amber-500/10 text-amber-600 border-amber-500/20',
-          label: 'Unsubscribed',
-        };
-      case 'negative_reply':
-        return {
-          cls: 'bg-orange-500/10 text-orange-400 border-orange-500/20',
-          label: 'Negative Reply',
-        };
-      default:
-        return {
-          cls: 'bg-[#d0d5dd]/10 text-[#475467] border-[#d0d5dd]',
-          label: r || 'Manual',
-        };
-    }
-  };
+  const columns = [
+    {
+      key: 'email',
+      header: 'Email',
+      render: (item) => (
+        <div className="min-w-0">
+          <div className="font-semibold text-[#0f172a] break-all">{item.email}</div>
+          {item.lead_name || item.lead_business ? (
+            <div className="text-[12px] text-[#475569]">
+              {[item.lead_name, item.lead_business].filter(Boolean).join(' · ')}
+            </div>
+          ) : null}
+        </div>
+      ),
+    },
+    {
+      key: 'reason',
+      header: 'Category',
+      render: (item) => {
+        const meta = REASON_META[item.reason] || REASON_META.manual;
+        return <Badge tone={meta.tone}>{meta.label}</Badge>;
+      },
+    },
+    {
+      key: 'details',
+      header: 'Details',
+      render: (item) => (
+        <span className="block max-w-[300px] truncate text-[13px] text-[#475569]" title={item.details || ''}>
+          {item.details || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'created_at',
+      header: 'Added',
+      align: 'right',
+      render: (item) => (
+        <span className="text-[12px] text-[#475569] whitespace-nowrap">
+          {item.created_at ? new Date(item.created_at).toLocaleDateString() : '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      header: 'Actions',
+      align: 'right',
+      render: (item) => (
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={Boolean(pending)}
+          onClick={() => handleRemove(item)}
+          aria-label={`Remove ${item.email}`}
+          className="hover:!text-[#be123c] hover:!bg-[#fff1f2]"
+        >
+          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+          Remove
+        </Button>
+      ),
+    },
+  ];
 
   return (
-    <div aria-busy={loading || Boolean(pending)} className="space-y-6">
-      <RequestError error={error} onRetry={loadList} />
-      <div className="view-heading flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-lg font-semibold text-[#182230]">Suppression &amp; Warm Leads</h2>
-          <p className="text-xs text-[#667085] mt-0.5">
-            Leads who reply are automatically removed from follow-ups, moved here as Warm Leads, and blocked from future cold campaigns.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            disabled={loading || Boolean(pending)}
-            onClick={loadList}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#eaecf0] bg-[#ffffff] px-3 py-2 text-xs font-medium text-[#475467] hover:bg-[#eaecf0] transition"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+    <div className="space-y-6 min-w-0">
+      <PageHeader
+        title="Suppression"
+        description="Addresses blocked across all campaigns, enrollments, and test sends."
+        secondaryActions={
+          <Button variant="secondary" onClick={loadList} loading={loading}>
+            <RefreshCw className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
             Refresh
-          </button>
-          <button
-            onClick={handleExportWarmExcel}
-            disabled={warmLeads.length === 0}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-700 hover:bg-emerald-500/20 disabled:opacity-40 transition"
-          >
-            <Flame className="h-3.5 w-3.5" />
-            Export Warm Leads (.xlsx)
-          </button>
-          <button
-            onClick={handleExportFilteredExcel}
+          </Button>
+        }
+        primaryAction={
+          <Button
+            variant="primary"
             disabled={filtered.length === 0}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-40 transition"
+            onClick={() => downloadSuppressionExcel(filtered)}
           >
-            <Download className="h-3.5 w-3.5" />
-            Export Excel (.xlsx)
-          </button>
-        </div>
-      </div>
+            <Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+            Export Excel
+          </Button>
+        }
+      />
 
-      {/* Add Entry Bar */}
+      <RequestError error={error} onRetry={loadList} />
+
+      {/* Add to Suppression Form (2 cols desktop, 1 col mobile) */}
       <form
         onSubmit={handleAdd}
-        className="rounded-xl border border-[#eaecf0]/80 bg-[#ffffff] p-4 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center text-xs"
+        className="rounded-[12px] border border-[#e2e8f0] bg-white p-5 space-y-4"
+        noValidate
       >
-        <input
-          type="email"
-          required
-          aria-label="Email address" value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          placeholder="Email address to suppress *"
-          className="sm:col-span-4 rounded-lg border border-[#eaecf0] bg-[#f9fafb] px-3 py-2 text-[#182230] placeholder:text-[#98a2b3] focus:border-blue-500 focus:outline-none"
-        />
-        <select
-          aria-label="Suppression reason" value={reason}
-          onChange={(e) => setReason(e.target.value)}
-          className="sm:col-span-2 rounded-lg border border-[#eaecf0] bg-[#f9fafb] px-2.5 py-2 text-[#344054] focus:border-blue-500 focus:outline-none"
-        >
-          <option value="manual">Manual</option>
-          <option value="warm_lead">Warm Lead</option>
-          <option value="unsubscribed">Unsubscribed</option>
-          <option value="bounced">Bounced</option>
-          <option value="negative_reply">Negative Reply</option>
-        </select>
-        <input
-          type="text"
-          aria-label="Details" value={details}
-          onChange={(e) => setDetails(e.target.value)}
-          placeholder="Optional note or reply summary"
-          className="sm:col-span-4 rounded-lg border border-[#eaecf0] bg-[#f9fafb] px-3 py-2 text-[#182230] placeholder:text-[#98a2b3] focus:border-blue-500 focus:outline-none"
-        />
-        <button
-          type="submit"
-          disabled={adding || Boolean(pending)}
-          className="sm:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 font-semibold text-white hover:bg-blue-700 disabled:opacity-50 transition"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Add
-        </button>
+        <div className="text-[15px] font-semibold text-[#0f172a]">Block an email address</div>
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <Field label="Email address" htmlFor="suppress-email" error={emailError} required>
+            <Input
+              id="suppress-email"
+              type="email"
+              placeholder="name@company.com"
+              value={email}
+              error={Boolean(emailError)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (emailError) setEmailError('');
+              }}
+            />
+          </Field>
+          <Field label="Reason" htmlFor="suppress-reason">
+            <Select id="suppress-reason" value={reason} onChange={(e) => setReason(e.target.value)}>
+              <option value="manual">Manual block</option>
+              <option value="unsubscribed">Unsubscribed</option>
+              <option value="bounced">Bounced</option>
+              <option value="negative_reply">Negative reply</option>
+              <option value="warm_lead">Warm lead</option>
+            </Select>
+          </Field>
+          <Field label="Note (optional)" htmlFor="suppress-details" className="md:col-span-2">
+            <Input
+              id="suppress-details"
+              type="text"
+              placeholder="Why this contact should not be emailed"
+              value={details}
+              onChange={(e) => setDetails(e.target.value)}
+            />
+          </Field>
+        </div>
+        <div className="flex justify-end">
+          <Button type="submit" variant="primary" loading={adding}>
+            <Plus className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+            Add to suppression
+          </Button>
+        </div>
       </form>
 
-      {/* List Table */}
-      <div className="data-panel overflow-hidden">
-        <div className="p-3.5 border-b border-[#eaecf0]/80 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-          <div className="relative w-full sm:w-72">
-            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#98a2b3]" />
-            <input
-              type="text"
-              aria-label="Search" value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search email, name, company, reply..."
-              className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-[#eaecf0] bg-[#f9fafb] text-xs text-[#182230] placeholder:text-[#98a2b3] focus:border-blue-500 focus:outline-none"
+      <Tabs items={tabs} value={reasonFilter} onChange={setReasonFilter} ariaLabel="Filter suppression by category" />
+
+      {loading && list.length === 0 ? (
+        <TableSkeleton rows={5} />
+      ) : (
+        <DataTable
+          rows={filtered}
+          columns={columns}
+          searchValue={search}
+          onSearchChange={setSearch}
+          searchPlaceholder="Search email, name, or note…"
+          renderMobileCard={(item) => {
+            const meta = REASON_META[item.reason] || REASON_META.manual;
+            return (
+              <div className="space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-semibold text-[14px] text-[#0f172a] break-all">{item.email}</div>
+                  <Badge tone={meta.tone}>{meta.label}</Badge>
+                </div>
+                {item.details ? <p className="text-[13px] text-[#475569]">{item.details}</p> : null}
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-[12px] text-[#64748b]">
+                    {item.created_at ? new Date(item.created_at).toLocaleDateString() : ''}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="danger-outline"
+                    disabled={Boolean(pending)}
+                    onClick={() => handleRemove(item)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    Remove
+                  </Button>
+                </div>
+              </div>
+            );
+          }}
+          emptyState={
+            <EmptyState
+              icon={ShieldBan}
+              title={list.length === 0 ? 'Suppression list is empty' : 'No matching suppressed addresses'}
+              description="Unsubscribes, hard bounces, warm replies, and manual blocks will appear here."
             />
-          </div>
-
-          <div className="flex items-center gap-1 rounded-lg border border-[#eaecf0] bg-[#f9fafb] p-0.5 overflow-x-auto">
-            {FILTER_TABS.map((tab) => (
-              <button
-                key={tab.key}
-                onClick={() => setReasonFilter(tab.key)}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition ${
-                  reasonFilter === tab.key
-                    ? 'bg-blue-600 text-white'
-                    : 'text-[#667085] hover:text-[#344054]'
-                }`}
-              >
-                {tab.label} ({counts[tab.key] || 0})
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-[#eaecf0]/80 bg-[#f2f4f7]/50 text-[#667085] uppercase tracking-wider text-[11px]">
-              <tr>
-                <th className="py-3 px-4 font-medium">Lead &amp; Email</th>
-                <th className="py-3 px-4 font-medium">Category</th>
-                <th className="py-3 px-4 font-medium">Campaign</th>
-                <th className="py-3 px-4 font-medium">Details / Reply</th>
-                <th className="py-3 px-4 font-medium">Added</th>
-                <th className="py-3 px-4 font-medium text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#eaecf0]/60">
-              {loading && list.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="py-10 text-center text-[#98a2b3]">
-                    Loading suppression list...
-                  </td>
-                </tr>
-              ) : error && filtered.length === 0 ? (<tr><td colSpan={6} className="p-8 text-center text-[#667085]">Unable to load data. Use Retry above.</td></tr>) : filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="py-12 text-center">
-                    <ShieldBan className="h-7 w-7 text-[#98a2b3] mx-auto mb-2" />
-                    <p className="text-sm font-medium text-[#475467]">No leads in this view</p>
-                  </td>
-                </tr>
-              ) : (
-                filtered.map((item, idx) => {
-                  const badge = reasonBadge(item.reason);
-                  return (
-                    <tr key={`${item.id}-${idx}`} className="hover:bg-[#f2f4f7]/40">
-                      <td className="py-3 px-4">
-                        <div className="font-mono text-[#182230]">{item.email}</div>
-                        {(item.lead_name || item.lead_business) && (
-                          <div className="text-[11px] text-[#667085] mt-0.5">
-                            {item.lead_name}
-                            {item.lead_name && item.lead_business ? ' · ' : ''}
-                            {item.lead_business}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-4">
-                        <span
-                          className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.cls}`}
-                        >
-                          {badge.label}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-[#475467]">
-                        {item.campaign_name || item.source_campaign_id || '—'}
-                      </td>
-                      <td className="py-3 px-4 text-[#667085] max-w-xs truncate" title={item.details}>
-                        {item.details || '—'}
-                      </td>
-                      <td className="py-3 px-4 text-[#98a2b3]">
-                        {item.created_at ? new Date(item.created_at).toLocaleDateString() : '—'}
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        <button
-                          disabled={Boolean(pending) || loading}
-                          onClick={() => handleRemove(item)}
-                          title="Remove from suppression list"
-                          className="p-1.5 rounded text-[#98a2b3] hover:bg-rose-100/60 hover:text-rose-600 transition"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+          }
+        />
+      )}
     </div>
   );
 }

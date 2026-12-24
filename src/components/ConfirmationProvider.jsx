@@ -1,8 +1,9 @@
 'use client';
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle, CircleHelp } from 'lucide-react';
+import Button from '@/components/ui/Button';
 
 const ConfirmationContext = createContext(null);
 
@@ -15,41 +16,70 @@ export function useConfirm() {
 export default function ConfirmationProvider({ children }) {
   const [question, setQuestion] = useState(null);
   const resolver = useRef(null);
-  const dialog = useRef(null);
+
   const confirm = useCallback((options) => {
     if (resolver.current) return Promise.resolve(false);
-    return new Promise((resolve) => { resolver.current = resolve; setQuestion(options); });
+    return new Promise((resolve) => {
+      resolver.current = resolve;
+      setQuestion(options);
+    });
   }, []);
+
   const settle = useCallback((approved) => {
     const resolve = resolver.current;
     resolver.current = null;
     setQuestion(null);
     resolve?.(approved);
   }, []);
-  useEffect(() => {
-    if (question && !dialog.current?.open) dialog.current?.showModal();
-  }, [question]);
-  useEffect(() => () => { resolver.current?.(false); resolver.current = null; }, []);
+
+  useEffect(() => () => {
+    resolver.current?.(false);
+    resolver.current = null;
+  }, []);
 
   const Icon = question?.danger ? AlertTriangle : CircleHelp;
-  const actionColor = question?.danger ? '#d92d20' : '#2563eb';
-  const buttonStyle = { minHeight: 40, padding: '9px 16px', border: '1px solid #d0d5dd', borderRadius: 7, background: '#ffffff', color: '#344054', fontSize: 13, fontWeight: 500, lineHeight: '20px', cursor: 'pointer', fontFamily: 'inherit' };
-  return <ConfirmationContext.Provider value={confirm}>
-    {children}
-    {question && createPortal(
-      <dialog ref={dialog} data-confirmation-dialog style={{ position: 'fixed', inset: 0, margin: 'auto', width: 'min(420px, calc(100vw - 32px))', height: 'fit-content', maxHeight: 'calc(100dvh - 32px)', boxSizing: 'border-box', padding: 0, overflow: 'auto', border: '1px solid #e4e7ec', borderRadius: 14, background: '#ffffff', color: '#182230', boxShadow: '0 24px 80px #10182830', fontFamily: 'var(--font-geist-sans), system-ui, sans-serif' }} role="alertdialog" aria-modal="true" aria-labelledby="confirmation-title" aria-describedby="confirmation-description"
-        onCancel={(event) => { event.preventDefault(); settle(false); }} onClose={() => settle(false)}
-        onClick={(event) => { if (event.target === event.currentTarget) settle(false); }}>
-        <div style={{ padding: 26 }}>
-          <style>{`[data-confirmation-dialog]::backdrop { background: rgba(16,24,40,.45); backdrop-filter: blur(3px); } [data-confirmation-dialog] button:focus-visible { outline: 3px solid #93b4fa; outline-offset: 2px; } [data-confirmation-dialog] button:hover { filter: brightness(.96); }`}</style>
-          <div style={{ display: 'grid', placeItems: 'center', boxSizing: 'border-box', width: 48, height: 48, marginBottom: 18, borderRadius: '50%', color: actionColor, background: question.danger ? '#fee4e2' : '#eff4ff', border: `5px solid ${question.danger ? '#fef3f2' : '#f8faff'}` }}><Icon size={22} /></div>
-          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, letterSpacing: '-0.3px', lineHeight: 1.4, color: '#182230' }} id="confirmation-title">{question.title}</h2>
-          <p style={{ margin: '10px 0 0', fontSize: 13, lineHeight: 1.7, color: '#667085', overflowWrap: 'anywhere' }} id="confirmation-description">{question.description}</p>
-          <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 10, marginTop: 26 }}>
-            <button type="button" style={buttonStyle} autoFocus onClick={() => settle(false)}>Cancel</button>
-            <button type="button" style={{ ...buttonStyle, color: '#ffffff', background: actionColor, borderColor: actionColor }} onClick={() => settle(true)}>{question.confirmLabel || 'Confirm'}</button>
-          </div>
-        </div>
-      </dialog>, document.body)}
-  </ConfirmationContext.Provider>;
+
+  return (
+    <ConfirmationContext.Provider value={confirm}>
+      {children}
+      <Dialog.Root open={Boolean(question)} onOpenChange={(open) => { if (!open) settle(false); }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[60] bg-[#0b1220]/50" />
+          <Dialog.Content
+            role="alertdialog"
+            className="fixed left-1/2 top-1/2 z-[60] w-[calc(100vw-32px)] max-w-[440px] -translate-x-1/2 -translate-y-1/2 rounded-[12px] border border-[#e2e8f0] bg-white p-6 text-[#0f172a] shadow-[0_24px_64px_rgba(15,23,42,0.24)] focus:outline-none"
+          >
+            <div
+              className={`mb-4 inline-flex h-11 w-11 items-center justify-center rounded-[10px] border ${
+                question?.danger
+                  ? 'border-[#fecdd3] bg-[#fff1f2] text-[#be123c]'
+                  : 'border-[#c7d7fe] bg-[#eff4ff] text-[#155eef]'
+              }`}
+            >
+              <Icon className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
+            </div>
+            <Dialog.Title className="font-[family-name:var(--font-heading)] text-[18px] font-semibold text-[#0f172a]">
+              {question?.title}
+            </Dialog.Title>
+            {question?.description ? (
+              <Dialog.Description className="mt-2 text-[14px] leading-6 text-[#475569]">
+                {question.description}
+              </Dialog.Description>
+            ) : null}
+            <div className="mt-6 flex flex-wrap justify-end gap-2.5">
+              <Button variant="secondary" onClick={() => settle(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant={question?.danger ? 'danger' : 'primary'}
+                onClick={() => settle(true)}
+              >
+                {question?.confirmLabel || 'Confirm'}
+              </Button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    </ConfirmationContext.Provider>
+  );
 }

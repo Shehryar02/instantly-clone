@@ -1,35 +1,34 @@
 'use client';
-import { useConfirm } from './ConfirmationProvider';
-import { errorText, fetchWithTimeout as fetch, requestJson } from '@/lib/api/client';
 
-import RequestError from './RequestError';
-import EnrollmentReport from './EnrollmentReport';
-import { formatEnrollmentResult } from '@/lib/campaigns/enrollment-summary';
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  X,
-  Users,
-  Mail,
-  CalendarClock,
-  CheckCircle2,
-  ArrowRight,
   ArrowLeft,
-  Plus,
-  Trash2,
-  Eye,
-  Send,
-  AlertCircle,
-  Search,
-  Play,
-  Save,
+  ArrowRight,
   Check,
+  Eye,
+  Pencil,
+  Play,
+  Plus,
+  Save,
+  Send,
+  Trash2,
 } from 'lucide-react';
+import { useConfirm } from '@/components/ConfirmationProvider';
+import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
+import Modal from '@/components/ui/Modal';
+import Button from '@/components/ui/Button';
+import Badge from '@/components/ui/Badge';
+import { Field, Input, Select, Textarea } from '@/components/ui/FormControls';
+import { runWithToast } from '@/components/ui/Toast';
+import RequestError from '@/components/RequestError';
+import { TableSkeleton } from '@/components/ui/Skeleton';
 
 const WIZARD_STEPS = [
-  { id: 1, title: 'Target Leads', icon: Users },
-  { id: 2, title: 'Emails & Follow-ups', icon: Mail },
-  { id: 3, title: 'Schedule & Senders', icon: CalendarClock },
-  { id: 4, title: 'Review & Launch', icon: CheckCircle2 },
+  { id: 1, title: 'Details' },
+  { id: 2, title: 'Sequence' },
+  { id: 3, title: 'Leads' },
+  { id: 4, title: 'Schedule' },
+  { id: 5, title: 'Review' },
 ];
 
 const DAYS_OF_WEEK = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -47,37 +46,12 @@ const COMMON_TIMEZONES = [
   'Australia/Sydney',
 ];
 
-function buildInitialDraft(existingCampaign, existingSteps, inboxes) {
-  const activeInboxIds = inboxes.filter((i) => i.status === 'active').map((i) => i.id);
-
-  if (existingCampaign) {
-    return {
-      campaign: {
-        ...existingCampaign,
-        inbox_ids_json: existingCampaign.inbox_ids_json || [],
-        sending_days_json: existingCampaign.sending_days_json || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
-      },
-      steps:
-        existingSteps && existingSteps.length > 0
-          ? existingSteps
-          : [
-              {
-                step_number: 1,
-                delay_days_min: 0,
-                delay_days_max: 0,
-                subject: '',
-                body: '',
-                variants_json: [],
-              },
-            ],
-    };
-  }
-
+function defaultDraft(inboxes = []) {
   return {
     campaign: {
       name: '',
       status: 'draft',
-      inbox_ids_json: activeInboxIds, // Auto-select active inboxes to prevent launch friction
+      inbox_ids_json: inboxes.filter((i) => i.status === 'active').map((i) => i.id),
       per_inbox_daily_cap: 30,
       rotation_rule: 'round_robin',
       timezone: 'America/New_York',
@@ -109,49 +83,53 @@ function buildInitialDraft(existingCampaign, existingSteps, inboxes) {
   };
 }
 
+function renderLocalPreview(text, sampleLead) {
+  const vars = {
+    first_name: sampleLead?.first_name || (sampleLead?.name || '').split(' ')[0] || 'Maya',
+    name: sampleLead?.name || 'Maya Chen',
+    company: sampleLead?.business || 'Northwind Logistics',
+    business: sampleLead?.business || 'Northwind Logistics',
+    email: sampleLead?.email || 'maya@northwind.example',
+  };
+  return String(text || '')
+    .replace(/\{\{([^}]+)\}\}/g, (_m, expr) => {
+      const [key, fallback = ''] = expr.split('|').map((s) => s.trim());
+      return vars[key.toLowerCase()] || fallback || '';
+    })
+    .replace(/\{([^{}|]+?\|[^{}]*?)\}/g, (_m, inner) => inner.split('|')[0]);
+}
+
 export default function CampaignWizardModal({
   isOpen,
   onClose,
   editingCampaignId = null,
   onCompleted,
-  onNotify,
 }) {
   const confirm = useConfirm();
-  const [wizardStep, setWizardStep] = useState(1);
-  const [loading, setLoading] = useState(true);
+  const [step, setStep] = useState(1);
+  const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
-  const [actionError, setActionError] = useState('');
-  const notify = (type, text) => { if (type === 'err') setActionError(text); onNotify?.(type, text); };
-  const [retry, setRetry] = useState(0);
-  const [savedCampaignId, setSavedCampaignId] = useState(editingCampaignId);
-  const [scheduledAt, setScheduledAt] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const submittingRef = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const [launching, setLaunching] = useState(false);
+  const [dirty, setDirty] = useState(false);
 
   const [inboxes, setInboxes] = useState([]);
-  const [sheetLeads, setSheetLeads] = useState([]);
-  const [existingEnrolledCount, setExistingEnrolledCount] = useState(0);
+  const [leads, setLeads] = useState([]);
+  const [draft, setDraft] = useState(() => defaultDraft([]));
+  const [errors, setErrors] = useState({});
 
-  const [draft, setDraft] = useState(null);
-  const [steps, setSteps] = useState([]);
+  // Sequence editor mobile tab ('edit' | 'preview') & active step index
+  const [seqMode, setSeqMode] = useState('edit');
+  const [activeStepIdx, setActiveStepIdx] = useState(0);
 
-  // Step 1: Lead targeting state
-  const [targetMode, setTargetMode] = useState('all'); // 'all' | 'list' | 'manual'
-  const [selectedLists, setSelectedLists] = useState(() => new Set());
-  const [selectedLeadIds, setSelectedLeadIds] = useState(() => new Set());
-  const [allowRisky, setAllowRisky] = useState(false);
-  const [leadSearch, setLeadSearch] = useState('');
-  const [enrollmentPlan, setEnrollmentPlan] = useState(null);
+  // Lead selection filter
+  const [selectedLists, setSelectedLists] = useState([]);
+  const [verifiedOnly, setVerifiedOnly] = useState(true);
+  const [previewSummary, setPreviewSummary] = useState(null);
 
-  // Step 2: Preview & test send state
-  const [previewStepNum, setPreviewStepNum] = useState(1);
-  const [previewLeadId, setPreviewLeadId] = useState('');
-  const [previewLeadQuery, setPreviewLeadQuery] = useState('');
-  const [previewResult, setPreviewResult] = useState(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
+  // Test send
   const [testEmail, setTestEmail] = useState('');
-  const [testInboxId, setTestInboxId] = useState('');
-  const [testSending, setTestSending] = useState(false);
+  const [sendingTest, setSendingTest] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -160,1291 +138,801 @@ export default function CampaignWizardModal({
     async function load() {
       setLoading(true);
       setLoadError('');
-      setWizardStep(1);
-      setPreviewResult(null);
+      setStep(1);
+      setErrors({});
+      setDirty(false);
+      setActiveStepIdx(0);
       try {
-        const [inbRes, leadsRes] = await Promise.all([fetch('/api/inboxes'), fetch('/api/leads')]);
-        const [inbData, leadsData] = await Promise.all([inbRes.json(), leadsRes.json()]);
-        if (!inbRes.ok || !leadsRes.ok) throw new Error(inbData.error || leadsData.error || 'Unable to load campaign setup');
-        const loadedInboxes = inbData.inboxes || [];
-        const loadedLeads = leadsData.leads || [];
+        const requests = [fetch('/api/inboxes'), fetch('/api/leads')];
+        if (editingCampaignId) requests.push(fetch(`/api/campaigns/${editingCampaignId}`));
+        const responses = await Promise.all(requests);
+        const payloads = await Promise.all(responses.map((r) => r.json().catch(() => ({}))));
 
-        let existingCamp = null;
-        let existingSteps = [];
-        let enrolledCount = 0;
-
-        if (editingCampaignId) {
-          const [campRes, clRes] = await Promise.all([
-            fetch(`/api/campaigns/${editingCampaignId}`),
-            fetch(`/api/campaigns/${editingCampaignId}/leads`),
-          ]);
-          const [campData, clData] = await Promise.all([campRes.json(), clRes.json()]);
-          if (!campRes.ok || !clRes.ok) throw new Error(campData.error || clData.error || 'Unable to load campaign');
-          if (campRes.ok) {
-            existingCamp = campData.campaign;
-            existingSteps = campData.steps || [];
-            enrolledCount = (clData.campaign_leads || []).length;
-          }
+        if (!responses[0].ok || !responses[1].ok) {
+          throw new Error(errorText(payloads[0], '') || errorText(payloads[1], 'Unable to load workspace data.'));
         }
-
         if (cancelled) return;
+
+        const loadedInboxes = payloads[0].inboxes || [];
+        const loadedLeads = payloads[1].leads || [];
         setInboxes(loadedInboxes);
-        setSheetLeads(loadedLeads);
-        setExistingEnrolledCount(enrolledCount);
+        setLeads(loadedLeads);
 
-        const initial = buildInitialDraft(existingCamp, existingSteps, loadedInboxes);
-        setDraft(initial.campaign);
-        setSteps(initial.steps);
-        setPreviewStepNum(1);
-
-        // Restore targeting hints if editing
-        if (existingCamp?.lead_filter_json?.list_names?.length) {
-          setTargetMode('list');
-          setSelectedLists(new Set(existingCamp.lead_filter_json.list_names));
+        if (editingCampaignId && responses[2]?.ok && payloads[2]?.campaign) {
+          setDraft({
+            campaign: {
+              ...defaultDraft(loadedInboxes).campaign,
+              ...payloads[2].campaign,
+              inbox_ids_json: payloads[2].campaign.inbox_ids_json || [],
+              sending_days_json: payloads[2].campaign.sending_days_json || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+            },
+            steps: payloads[2].steps?.length ? payloads[2].steps : defaultDraft(loadedInboxes).steps,
+          });
         } else {
-          setTargetMode('all');
-          setSelectedLists(new Set());
+          setDraft(defaultDraft(loadedInboxes));
         }
-        if (existingCamp?.lead_filter_json?.lead_ids) {
-          setTargetMode('manual');
-          setSelectedLeadIds(new Set(existingCamp.lead_filter_json.lead_ids));
-        } else setSelectedLeadIds(new Set());
-        setAllowRisky(existingCamp?.lead_filter_json?.verification_allowed?.includes('Risky') || false);
-        setLeadSearch('');
       } catch (err) {
-        if (!cancelled) setLoadError(err.message || 'Failed to load wizard data');
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : 'Unable to load campaign setup.');
       } finally {
         if (!cancelled) setLoading(false);
       }
     }
 
-    Promise.resolve().then(() => { if (!cancelled) load(); });
+    load();
     return () => {
       cancelled = true;
     };
-  }, [isOpen, editingCampaignId, onNotify, retry]);
+  }, [isOpen, editingCampaignId]);
 
   const availableLists = useMemo(() => {
-    const counts = new Map();
-    for (const l of sheetLeads) {
-      if (l.list_name) {
-        counts.set(l.list_name, (counts.get(l.list_name) || 0) + 1);
-      }
+    const set = new Set();
+    for (const l of leads) {
+      if (l.list_name) set.add(l.list_name);
     }
-    return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
-  }, [sheetLeads]);
+    return Array.from(set).sort();
+  }, [leads]);
 
-  const eligibleLeadsPreview = useMemo(() => {
-    const allowed = new Set(allowRisky ? ['valid', 'risky'] : ['valid']);
-    return sheetLeads.filter((l) => {
-      if (!l.email) return false;
-      if (!allowed.has(String(l.verification || '').toLowerCase())) return false;
-      if (targetMode === 'list') {
-        return selectedLists.has(l.list_name);
-      }
-      if (targetMode === 'manual') {
-        return selectedLeadIds.has(l.id);
-      }
-      return true;
-    });
-  }, [sheetLeads, allowRisky, targetMode, selectedLists, selectedLeadIds]);
-
-  useEffect(() => {
-    if (!isOpen) return undefined;
-    const verificationAllowed = allowRisky ? ['Valid', 'Risky'] : ['Valid'];
-    const targeting = targetMode === 'list'
-      ? { list_names: Array.from(selectedLists), verification_allowed: verificationAllowed }
-      : targetMode === 'manual'
-        ? { lead_ids: Array.from(selectedLeadIds), verification_allowed: verificationAllowed }
-        : { verification_allowed: verificationAllowed };
-    const handle = setTimeout(async () => {
-      try {
-        const res = await fetch('/api/campaigns/enrollment-preview', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...targeting, campaign_id: savedCampaignId || '' }),
-        });
-        const data = await res.json();
-        if (res.ok) setEnrollmentPlan(data);
-      } catch {
-        setEnrollmentPlan(null);
-      }
-    }, 250);
-    return () => clearTimeout(handle);
-  }, [isOpen, allowRisky, targetMode, selectedLists, selectedLeadIds, savedCampaignId, sheetLeads]);
-
-  const filteredManualLeads = useMemo(() => {
-    const q = leadSearch.trim().toLowerCase();
-    return sheetLeads.filter((l) => {
-      if (!q) return true;
-      return (
-        String(l.name || '').toLowerCase().includes(q) ||
-        String(l.business || '').toLowerCase().includes(q) ||
-        String(l.email || '').toLowerCase().includes(q) ||
-        String(l.list_name || '').toLowerCase().includes(q)
-      );
-    });
-  }, [sheetLeads, leadSearch]);
-
-  if (!isOpen) return null;
-
-  const toggleList = (listName) => {
-    setSelectedLists((prev) => {
-      const next = new Set(prev);
-      if (next.has(listName)) next.delete(listName);
-      else next.add(listName);
-      return next;
-    });
+  const updateCampaign = (patch) => {
+    setDirty(true);
+    setDraft((prev) => ({ ...prev, campaign: { ...prev.campaign, ...patch } }));
   };
 
-  const toggleLeadId = (id) => {
-    setSelectedLeadIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleDay = (day) => {
-    setDraft((prev) => {
-      const next = new Set(prev.sending_days_json || []);
-      if (next.has(day)) next.delete(day);
-      else next.add(day);
-      return { ...prev, sending_days_json: Array.from(next) };
-    });
-  };
-
-  const toggleInbox = (id) => {
-    setDraft((prev) => {
-      const next = new Set(prev.inbox_ids_json || []);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return { ...prev, inbox_ids_json: Array.from(next) };
-    });
+  const updateStepItem = (idx, patch) => {
+    setDirty(true);
+    setDraft((prev) => ({
+      ...prev,
+      steps: prev.steps.map((s, i) => (i === idx ? { ...s, ...patch } : s)),
+    }));
   };
 
   const addFollowUpStep = () => {
-    setSteps((prev) => [
+    setDirty(true);
+    setDraft((prev) => {
+      const nextNum = prev.steps.length + 1;
+      return {
+        ...prev,
+        steps: [
+          ...prev.steps,
+          {
+            step_number: nextNum,
+            delay_days_min: 3,
+            delay_days_max: 4,
+            subject: '',
+            body: '{Hi|Hello} {{first_name|there}},\n\nBumping this up in case it slipped past your inbox.',
+            variants_json: [],
+          },
+        ],
+      };
+    });
+    setActiveStepIdx(draft.steps.length);
+  };
+
+  const removeStep = (idx) => {
+    if (draft.steps.length <= 1) return;
+    setDirty(true);
+    setDraft((prev) => ({
       ...prev,
-      {
-        step_number: prev.length + 1,
-        delay_days_min: 2,
-        delay_days_max: 4,
-        subject: '',
-        body: 'Hi {{first_name|there}}, just following up on my previous note.',
-        variants_json: [],
-      },
-    ]);
+      steps: prev.steps
+        .filter((_, i) => i !== idx)
+        .map((s, i) => ({ ...s, step_number: i + 1 })),
+    }));
+    setActiveStepIdx((prev) => Math.max(0, Math.min(prev, draft.steps.length - 2)));
   };
 
-  const removeStep = (index) => {
-    if (index === 0) return;
-    setSteps((prev) =>
-      prev.filter((_, i) => i !== index).map((s, i) => ({ ...s, step_number: i + 1 }))
-    );
-  };
-
-  const handlePreview = async () => {
-    const activeStep = steps[previewStepNum - 1] || steps[0];
-    if (!activeStep) return;
-    if (previewLoading) return;
-    setPreviewResult(null);
-    setPreviewLoading(true);
-    try {
-      const data = await requestJson('/api/preview', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ campaign: draft, steps, step_number: previewStepNum,
-          lead: sheetLeads.find((lead) => lead.id === previewLeadId) || { first_name: 'Alex', business: 'Acme Labs', email: 'preview@example.com' } }),
-      });
-      setPreviewResult(data);
-
-    } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Preview failed');
-    } finally {
-      setPreviewLoading(false);
+  const validateCurrentStep = (targetStep = step) => {
+    const errs = {};
+    if (targetStep === 1) {
+      if (!draft.campaign.name.trim()) errs.name = 'Give this campaign a name.';
+      if (!draft.campaign.inbox_ids_json.length) errs.inboxes = 'Select at least one sender mailbox.';
     }
+    if (targetStep === 2) {
+      if (!draft.steps[0]?.subject?.trim()) errs.subject = 'Step 1 requires a subject line.';
+      if (draft.steps.some((s) => !s.body?.trim())) errs.body = 'Every step needs an email body.';
+    }
+    if (targetStep === 4) {
+      if (!draft.campaign.sending_days_json.length) errs.days = 'Pick at least one sending day.';
+      if (Number(draft.campaign.daily_limit) < 1) errs.daily_limit = 'Daily limit must be at least 1.';
+    }
+    setErrors(errs);
+    return Object.keys(errs).length === 0;
   };
 
-  const handleTestSend = async () => {
-    if (!testEmail.trim()) return;
-    if (!savedCampaignId) {
-      notify('err', 'Save as Draft first (at Step 4) to send a live test email.');
-      return;
-    }
-    if (testSending) return;
-    setActionError('');
-    if (!await confirm({ title: 'Send test email?', description: `An actual test email will be sent to ${testEmail.trim()}.`, confirmLabel: 'Send test email' })) return;
-    setTestSending(true);
+  const goNext = () => {
+    if (!validateCurrentStep(step)) return;
+    setStep((s) => Math.min(5, s + 1));
+  };
+
+  const runEnrollmentPreview = async () => {
     try {
-      const activeStep = steps[previewStepNum - 1] || steps[0];
-      const res = await fetch(`/api/campaigns/${savedCampaignId}/test-send`, {
+      const res = await fetch('/api/campaigns/enrollment-preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          request_id: crypto.randomUUID(),
-          to_email: testEmail.trim(),
-          inbox_id: testInboxId || undefined,
-          step_number: previewStepNum,
-          lead_id: previewLeadId || undefined,
-          subject: activeStep?.subject,
-          first_subject: steps[0]?.subject,
-          body: activeStep?.body,
-          include_unsubscribe_footer: Boolean(draft?.include_unsubscribe_footer),
-          physical_address: draft?.physical_address || '',
+          list_names: selectedLists,
+          verification_filter: verifiedOnly ? ['Valid'] : [],
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(errorText(data, 'Test send failed'));
-      onNotify?.('ok', `Test email sent from ${data.from} to ${data.to}`);
-    } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Test send failed');
-    } finally {
-      setTestSending(false);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) setPreviewSummary(data);
+    } catch {
+      // silent preview fallback
     }
   };
 
-  const buildTargetingPayload = () => {
-    const verification_allowed = allowRisky ? ['Valid', 'Risky'] : ['Valid'];
-    if (targetMode === 'list') {
-      return { list_names: Array.from(selectedLists), verification_allowed };
+  useEffect(() => {
+    if (isOpen && step === 3) {
+      Promise.resolve().then(() => runEnrollmentPreview());
     }
-    if (targetMode === 'manual') {
-      return { lead_ids: Array.from(selectedLeadIds), verification_allowed };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, step, selectedLists, verifiedOnly]);
+
+  const persistCampaign = async () => {
+    const url = editingCampaignId ? `/api/campaigns/${editingCampaignId}` : '/api/campaigns';
+    const method = editingCampaignId ? 'PATCH' : 'POST';
+    const res = await fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...draft.campaign,
+        steps: draft.steps,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(errorText(data, 'Could not save campaign.'));
+    const campId = data.campaign?.id || editingCampaignId;
+
+    if (!editingCampaignId && campId && (selectedLists.length > 0 || leads.length > 0)) {
+      await fetch(`/api/campaigns/${campId}/leads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          list_names: selectedLists,
+          verification_filter: verifiedOnly ? ['Valid'] : [],
+        }),
+      });
     }
-    return { verification_allowed };
+    return campId;
   };
 
-  const goToStep = (next) => {
-    if (submitting || loading || loadError) return;
-    setActionError('');
-    if (next > wizardStep) {
-      if (!draft?.name?.trim()) { setActionError('Enter a campaign name before continuing.'); setWizardStep(1); return; }
-      if (targetMode === 'list' && !selectedLists.size) { setActionError('Select at least one lead list.'); setWizardStep(1); return; }
-      if (targetMode === 'manual' && !selectedLeadIds.size && !existingEnrolledCount) { setActionError('Select at least one lead.'); setWizardStep(1); return; }
-      if (next > 2 && (!steps[0]?.subject?.trim() || steps.some((step) => !step.body?.trim()))) { setActionError('Add a subject to the first email and a body to every email.'); setWizardStep(2); return; }
-      if (next > 3 && (!(draft.sending_days_json || []).length || draft.window_end <= draft.window_start || Number(draft.max_delay_sec) < Number(draft.min_delay_sec))) { setActionError('Check sending days, hours and delay range.'); setWizardStep(3); return; }
-    }
-    setWizardStep(next);
-  };
-
-  const handleFinish = async (shouldLaunch, keepOpen = false) => {
-    setActionError('');
-    if (submittingRef.current || testSending) return;
-    if (targetMode === 'list' && !selectedLists.size) { notify('err', 'Select at least one lead list.'); setWizardStep(1); return; }
-    if (!draft?.name?.trim()) {
-      notify('err', 'Please enter a campaign name in Step 1.');
-      setWizardStep(1);
-      return;
-    }
-    if (!steps[0]?.subject?.trim() || !steps[0]?.body?.trim()) {
-      notify('err', 'Step 1 needs both a subject and an email body.');
-      setWizardStep(2);
-      return;
-    }
-    if (shouldLaunch) {
-      if ((draft.inbox_ids_json || []).length === 0) {
-        notify('err', 'Select at least one active sender inbox in Step 3 before launching.');
-        setWizardStep(3);
-        return;
-      }
-      if (!draft.physical_address?.trim()) {
-        notify('err', 'Enter your physical mailing address in Step 3 for compliance.');
-        setWizardStep(3);
-        return;
-      }
-    }
-
-    if (shouldLaunch && eligibleLeadsPreview.length === 0 && existingEnrolledCount === 0) {
-      notify('err', 'No eligible leads to email. Mark leads Valid, or include Risky, before launch.');
-      setWizardStep(1);
-      return;
-    }
-
-    const previewText = formatEnrollmentResult(enrollmentPlan || { added: eligibleLeadsPreview.length, skipped: {} });
-    if (!await confirm({ title: shouldLaunch ? (scheduledAt ? 'Schedule campaign?' : 'Launch campaign?') : 'Save campaign?', description: shouldLaunch ? `Save and ${scheduledAt ? 'schedule' : 'launch'} "${draft.name}"? ${previewText.added} leads will be enrolled and ${previewText.total} will be skipped. Emails send only while the worker is running and inside the sending window.` : `Save "${draft.name}". ${previewText.added} leads will be enrolled and ${previewText.total} will be skipped.`, confirmLabel: shouldLaunch ? (scheduledAt ? 'Schedule campaign' : 'Launch campaign') : 'Save campaign' })) return;
-    submittingRef.current = true;
-    setSubmitting(true);
+  const handleSaveDraft = async () => {
+    if (!validateCurrentStep(1) || !validateCurrentStep(2)) return;
+    setSaving(true);
     try {
-      const targeting = buildTargetingPayload();
-      const payload = {
-        name: draft.name.trim(),
-        lead_filter: targeting,
-        inbox_ids: draft.inbox_ids_json || [],
-        per_inbox_daily_cap: Number(draft.per_inbox_daily_cap),
-        rotation_rule: draft.rotation_rule,
-        timezone: draft.timezone,
-        timezone_mode: draft.timezone_mode,
-        sending_days: draft.sending_days_json || [],
-        window_start: draft.window_start,
-        window_end: draft.window_end,
-        daily_limit: Number(draft.daily_limit),
-        min_delay_sec: Number(draft.min_delay_sec),
-        max_delay_sec: Number(draft.max_delay_sec),
-        stop_on_reply: Boolean(draft.stop_on_reply),
-        stop_on_bounce: Boolean(draft.stop_on_bounce),
-        stop_on_unsubscribe: Boolean(draft.stop_on_unsubscribe),
-        bounce_threshold_pct: Number(draft.bounce_threshold_pct),
-        physical_address: (draft.physical_address || '').trim(),
-        unsubscribe_text: (draft.unsubscribe_text || 'Unsubscribe').trim(),
-        include_unsubscribe_footer: Boolean(draft.include_unsubscribe_footer),
-        steps: steps.map((s, idx) => ({
-          id: s.id,
-          step_number: idx + 1,
-          delay_days_min: idx === 0 || s.delay_unit === 'hours' ? 0 : Number(s.delay_days_min ?? 2),
-          delay_days_max: idx === 0 || s.delay_unit === 'hours' ? 0 : Number(s.delay_days_max ?? 4),
-          delay_hours_min: idx === 0 || s.delay_unit !== 'hours' ? 0 : Number(s.delay_days_min ?? 2),
-          delay_hours_max: idx === 0 || s.delay_unit !== 'hours' ? 0 : Number(s.delay_days_max ?? 4),
-          subject: idx === 0 ? s.subject : '',
-          body: s.body,
-          variants: s.variants_json || [],
-        })),
-      };
+      await runWithToast(
+        'Saving campaign…',
+        async () => {
+          await persistCampaign();
+          setDirty(false);
+          onCompleted?.();
+        },
+        'Campaign saved.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
 
-      let campId = savedCampaignId;
-      if (campId) {
-        const res = await fetch(`/api/campaigns/${campId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(errorText(data, 'Failed to update campaign'));
-      } else {
-        const res = await fetch('/api/campaigns', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(errorText(data, 'Failed to create campaign'));
-        campId = data.campaign.id;
-        setSavedCampaignId(campId);
-      }
+  const handleLaunch = async () => {
+    if (!validateCurrentStep(1) || !validateCurrentStep(2) || !validateCurrentStep(4)) return;
+    const approved = await confirm({
+      title: 'Launch campaign?',
+      description: `Launch "${draft.campaign.name}"? Enrolled leads will start receiving emails during your configured sending window.`,
+      confirmLabel: 'Launch campaign',
+    });
+    if (!approved) return;
 
-      // Enroll targeted leads (when selecting manual leads with 0 checked on an edit, skip re-assign)
-      const shouldAssign =
-        !(editingCampaignId && targetMode === 'manual' && selectedLeadIds.size === 0) &&
-        !(editingCampaignId && targetMode === 'all' && existingEnrolledCount > 0 && eligibleLeadsPreview.length === 0);
-
-      let assignSummary = '';
-      if (shouldAssign && !(targetMode === 'manual' && selectedLeadIds.size === 0)) {
-        const assignRes = await fetch(`/api/campaigns/${campId}/leads`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(targeting),
-        });
-        const assignData = await assignRes.json();
-        if (!assignRes.ok) throw new Error(errorText(assignData, 'Campaign saved, but enrollment failed. Retry to finish.'));
-        if (assignRes.ok) {
-          setEnrollmentPlan(assignData);
-          const summary = formatEnrollmentResult(assignData);
-          assignSummary = ` (${summary.added} enrolled, ${summary.total} skipped${summary.names.length ? `: ${summary.names.join(', ')}` : ''})`;
-        }
-      }
-
-      if (shouldLaunch) {
-        const launchRes = await fetch(`/api/campaigns/${campId}/launch`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(scheduledAt ? { scheduled_at: new Date(scheduledAt).toISOString() } : {}),
-        });
-        const launchData = await launchRes.json();
-        if (!launchRes.ok && launchRes.status === 422 && launchData.error?.code === 'preflight') {
-          const skip = await confirm({
-            title: 'Skip leads with missing variables?',
-            description: errorText(launchData, 'Some leads are missing template variables.'),
-            confirmLabel: 'Skip those leads and launch',
-          });
-          if (!skip) throw new Error(errorText(launchData, 'Failed to launch campaign'));
-          const retry = await fetch(`/api/campaigns/${campId}/launch`, {
+    setLaunching(true);
+    try {
+      await runWithToast(
+        'Launching campaign…',
+        async () => {
+          const campId = await persistCampaign();
+          const res = await fetch(`/api/campaigns/${campId}/launch`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...(scheduledAt ? { scheduled_at: new Date(scheduledAt).toISOString() } : {}), skip_problem_leads: true }),
+            body: JSON.stringify({}),
           });
-          const retryData = await retry.json();
-          if (!retry.ok) throw new Error(errorText(retryData, 'Failed to launch campaign'));
-        } else if (!launchRes.ok) throw new Error(errorText(launchData, 'Failed to launch campaign'));
-        onNotify?.('ok', `Campaign "${draft.name}" ${scheduledAt ? 'scheduled' : 'launched'}${assignSummary}!`);
-      } else {
-        onNotify?.('ok', `Campaign "${draft.name}" saved${assignSummary}.`);
-      }
-
-      await onCompleted?.();
-      if (!keepOpen) onClose();
-    } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Failed to save campaign');
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(errorText(data, 'Could not launch campaign.'));
+          setDirty(false);
+          onCompleted?.();
+        },
+        'Campaign launched.'
+      );
     } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
+      setLaunching(false);
     }
   };
 
-  return (
-    <div role="dialog" aria-modal="true" aria-label="Campaign setup" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 backdrop-blur-sm p-4">
-      <div className="campaign-dialog w-full max-w-4xl max-h-[92vh] flex flex-col rounded-xl border border-[#eaecf0] bg-[#ffffff] shadow-2xl overflow-hidden">
-        {/* Top Modal Bar */}
-        <div className="flex shrink-0 items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4 border-b border-[#eaecf0]/80 bg-[#ffffff]">
-          <div>
-            <h2 className="text-sm font-semibold text-[#182230]">
-              {editingCampaignId ? `Edit Campaign · ${draft?.name || ''}` : 'Create New Campaign'}
-            </h2>
-            <p className="text-[11px] text-[#667085]">
-              Follow the 4 steps: target leads, write sequence &amp; follow-ups, set schedule, and launch.
-            </p>
-          </div>
-          <button
-            disabled={submitting || testSending}
-            aria-label="Close campaign setup"
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-[#667085] hover:bg-[#eaecf0] hover:text-[#182230]"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+  const handleSendTest = async () => {
+    if (!testEmail.trim() || !testEmail.includes('@')) return;
+    setSendingTest(true);
+    try {
+      await runWithToast(
+        'Sending test email…',
+        async () => {
+          const campId = await persistCampaign();
+          const res = await fetch(`/api/campaigns/${campId}/test-send`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ to: testEmail.trim(), step_number: 1 }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(errorText(data, 'Could not send test email.'));
+        },
+        `Sent [TEST] email to ${testEmail.trim()}.`
+      );
+    } finally {
+      setSendingTest(false);
+    }
+  };
 
-        {/* Stepper Bar (Instantly / Apollo style) */}
-        <div className="wizard-stepper shrink-0 px-3 py-2 sm:px-6 sm:py-3 border-b border-[#eaecf0]/80 bg-[#ffffff] flex gap-2 overflow-x-auto">
-          {WIZARD_STEPS.map((s) => {
-            const Icon = s.icon;
-            const active = wizardStep === s.id;
-            const passed = wizardStep > s.id;
+  const currentSeqStep = draft.steps[activeStepIdx] || draft.steps[0];
+  const sampleLead = leads[0] || null;
+
+  return (
+    <Modal
+      open={isOpen}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      title={editingCampaignId ? 'Edit campaign' : 'New campaign'}
+      description="Follow the five steps below. Your progress stays saved when moving back and forth."
+      size="xl"
+      dirty={dirty}
+      footer={
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <div>
+            {step > 1 ? (
+              <Button variant="secondary" onClick={() => setStep((s) => Math.max(1, s - 1))} disabled={saving || launching}>
+                <ArrowLeft className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                Back
+              </Button>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" onClick={handleSaveDraft} loading={saving} disabled={launching}>
+              <Save className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+              Save draft
+            </Button>
+            {step < 5 ? (
+              <Button variant="primary" onClick={goNext} disabled={saving || launching}>
+                Next
+                <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+              </Button>
+            ) : (
+              <Button variant="primary" onClick={handleLaunch} loading={launching} disabled={saving}>
+                <Play className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                Launch campaign
+              </Button>
+            )}
+          </div>
+        </div>
+      }
+    >
+      <div className="space-y-6">
+        {/* Visible 5-step Progress Bar */}
+        <ol className="grid grid-cols-5 gap-1.5 sm:gap-2" aria-label="Campaign setup progress">
+          {WIZARD_STEPS.map((ws) => {
+            const isCurrent = ws.id === step;
+            const isDone = ws.id < step;
             return (
-              <button
-                key={s.id}
-                type="button"
-                disabled={submitting || loading || Boolean(loadError)}
-                onClick={() => goToStep(s.id)}
-                className={`flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs border transition ${
-                  active
-                    ? 'border-blue-500/50 bg-blue-500/10 text-[#182230]'
-                    : passed
-                      ? 'border-[#eaecf0] bg-[#f2f4f7]/60 text-[#475467] hover:border-[#d0d5dd]'
-                      : 'border-transparent text-[#98a2b3] hover:text-[#475467]'
-                }`}
-              >
-                <span
-                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold ${
-                    active
-                      ? 'bg-blue-600 text-white'
-                      : passed
-                        ? 'bg-emerald-500/20 text-emerald-600'
-                        : 'bg-[#eaecf0] text-[#667085]'
+              <li key={ws.id}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (ws.id < step || validateCurrentStep(step)) setStep(ws.id);
+                  }}
+                  className={`flex w-full items-center justify-center sm:justify-start gap-2 rounded-[8px] border px-2 py-2 text-[12px] sm:text-[13px] font-semibold transition-colors ${
+                    isCurrent
+                      ? 'border-[#155eef] bg-[#eff4ff] text-[#155eef]'
+                      : isDone
+                        ? 'border-[#a7f3d0] bg-[#ecfdf5] text-[#047857]'
+                        : 'border-[#e2e8f0] bg-[#f8fafc] text-[#475569]'
                   }`}
                 >
-                  {passed ? <Check className="h-3 w-3" /> : s.id}
-                </span>
-                <span className="font-medium truncate flex items-center gap-1.5">
-                  <Icon className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                  {s.title}
-                </span>
-              </button>
+                  <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-white text-[11px] font-bold">
+                    {isDone ? <Check className="h-3 w-3" strokeWidth={2.2} /> : ws.id}
+                  </span>
+                  <span className="hidden sm:inline truncate">{ws.title}</span>
+                </button>
+              </li>
             );
           })}
-        </div>
+        </ol>
 
-        {/* Step Body */}
-        <fieldset disabled={submitting || testSending} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
-          {actionError && <div role="alert" className="mb-4 rounded border border-rose-900 bg-rose-100/30 p-3 text-xs text-rose-800">{actionError}</div>}
-          {loadError ? <RequestError error={loadError} onRetry={() => setRetry((n) => n + 1)} /> : loading || !draft ? (
-            <div className="py-16 text-center text-xs text-[#667085]">Loading campaign setup...</div>
-          ) : (
-            <>
-              {wizardStep === 2 && !savedCampaignId && <button type="button" disabled={submitting} onClick={() => handleFinish(false, true)} className="mb-4 rounded border border-blue-700 px-3 py-2 text-xs text-blue-700">{submitting ? 'Saving draft…' : 'Save draft to enable test sending'}</button>}
-              {/* STEP 1: CAMPAIGN NAME & LEAD TARGETING */}
-              {wizardStep === 1 && (
-                <div className="space-y-5 text-xs max-w-3xl mx-auto">
-                  <div>
-                    <label className="block text-[#475467] font-medium mb-1.5">Campaign Name *</label>
-                    <input
-                      aria-label="Campaign name" value={draft.name}
-                      onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                      placeholder="e.g. Q4 SaaS Founders Outbound"
-                      className="w-full rounded-lg border border-[#eaecf0] bg-[#f9fafb] px-3.5 py-2.5 text-sm text-[#182230] focus:border-blue-500 focus:outline-none"
+        {loadError ? (
+          <RequestError error={loadError} />
+        ) : loading ? (
+          <TableSkeleton rows={4} />
+        ) : (
+          <>
+            {/* STEP 1: DETAILS */}
+            {step === 1 ? (
+              <div className="space-y-5">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <Field label="Campaign name" htmlFor="camp-name" error={errors.name} required className="md:col-span-2">
+                    <Input
+                      id="camp-name"
+                      placeholder="e.g. Q1 Logistics Outreach"
+                      value={draft.campaign.name}
+                      error={Boolean(errors.name)}
+                      onChange={(e) => updateCampaign({ name: e.target.value })}
                     />
-                  </div>
+                  </Field>
 
-                  <div className="rounded-xl border border-[#eaecf0] bg-[#f9fafb] p-4 space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <h3 className="text-sm font-medium text-[#182230]">Which leads are you targeting?</h3>
-                        <p className="text-[11px] text-[#667085]">
-                          From your Google Sheet ({sheetLeads.length} total leads
-                          {existingEnrolledCount > 0 ? ` · ${existingEnrolledCount} already enrolled` : ''})
-                        </p>
-                      </div>
-                      <span className="rounded-full border border-blue-500/30 bg-blue-500/10 px-3 py-1 text-[11px] font-medium text-blue-700">
-                        {targetMode === 'manual'
-                          ? `${selectedLeadIds.size} selected`
-                          : `${eligibleLeadsPreview.length} eligible`}
-                      </span>
-                    </div>
-
-                    {/* Targeting Mode Selector */}
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      {[
-                        {
-                          id: 'all',
-                          title: 'All Verified Leads',
-                          desc: 'Enroll every valid lead not in another active campaign',
-                        },
-                        {
-                          id: 'list',
-                          title: 'Filter by List Tag',
-                          desc: 'Target specific uploaded CSV/Excel list segments',
-                        },
-                        {
-                          id: 'manual',
-                          title: 'Pick Individual Leads',
-                          desc: 'Select exact contacts from your sheet',
-                        },
-                      ].map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => setTargetMode(opt.id)}
-                          className={`rounded-lg border p-3 text-left transition ${
-                            targetMode === opt.id
-                              ? 'border-blue-500 bg-blue-500/10'
-                              : 'border-[#eaecf0] bg-[#ffffff] hover:border-[#d0d5dd]'
-                          }`}
-                        >
-                          <div className="font-semibold text-[#182230]">{opt.title}</div>
-                          <div className="text-[11px] text-[#667085] mt-0.5">{opt.desc}</div>
-                        </button>
-                      ))}
-                    </div>
-
-                    {targetMode === 'list' && (
-                      <div className="space-y-2 pt-1">
-                        <div className="text-[11px] text-[#667085]">Select list tags:</div>
-                        {availableLists.length === 0 ? (
-                          <div className="rounded-lg border border-[#eaecf0] bg-[#ffffff] p-3 text-[#98a2b3]">
-                            No list tags found on your synced leads yet. You can add list tags in the Leads &amp; Sheets tab, or switch to &quot;All Verified Leads&quot;.
-                          </div>
-                        ) : (
-                          <div className="flex flex-wrap gap-2">
-                            {availableLists.map((item) => {
-                              const active = selectedLists.has(item.name);
-                              return (
-                                <button
-                                  key={item.name}
-                                  type="button"
-                                  onClick={() => toggleList(item.name)}
-                                  className={`rounded-lg border px-3 py-1.5 text-xs transition ${
-                                    active
-                                      ? 'border-blue-500 bg-blue-500/15 text-blue-700'
-                                      : 'border-[#eaecf0] bg-[#ffffff] text-[#475467] hover:border-[#d0d5dd]'
-                                  }`}
-                                >
-                                  {item.name} ({item.count})
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {targetMode === 'manual' && (
-                      <div className="space-y-2.5 pt-1">
-                        <div className="relative">
-                          <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#98a2b3]" />
-                          <input
-                            value={leadSearch}
-                            onChange={(e) => setLeadSearch(e.target.value)}
-                            placeholder="Search leads by name, email, business..."
-                            spellCheck={false}
-                            autoComplete="off"
-                            className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#eaecf0] bg-[#ffffff] text-[#182230] focus:border-blue-500 focus:outline-none"
-                          />
-                        </div>
-                        <div className="text-[11px] text-[#667085]">
-                          {filteredManualLeads.length} match{filteredManualLeads.length === 1 ? '' : 'es'}
-                          {filteredManualLeads.length > 50 ? ' · showing the first 50' : ''}
-                        </div>
-                        <div className="max-h-64 overflow-y-auto rounded-lg border border-[#eaecf0] divide-y divide-[#eaecf0]/60 bg-[#ffffff]">
-                          {filteredManualLeads.length === 0 ? (
-                            <div className="p-4 text-center text-[#98a2b3]">
-                              {sheetLeads.length === 0
-                                ? 'No leads found in database. Import or add leads in the Leads tab first.'
-                                : `No leads match “${leadSearch.trim()}”.`}
-                            </div>
-                          ) : (
-                            filteredManualLeads.slice(0, 50).map((l, idx) => (
-                              <label
-                                key={`${l.id}-${idx}`}
-                                className="flex items-center justify-between px-3 py-2 hover:bg-[#f2f4f7]/60 cursor-pointer"
-                              >
-                                <div className="flex items-center gap-2.5 min-w-0">
-                                  <input
-                                    type="checkbox"
-                                    checked={selectedLeadIds.has(l.id)}
-                                    onChange={() => toggleLeadId(l.id)}
-                                    className="rounded border-[#d0d5dd] accent-blue-500"
-                                  />
-                                  <div className="min-w-0">
-                                    <div className="text-[#182230] font-medium truncate">
-                                      {l.name}{' '}
-                                      {l.business && (
-                                        <span className="text-[#98a2b3] font-normal">· {l.business}</span>
-                                      )}
-                                    </div>
-                                    <div className="font-mono text-[11px] text-[#667085] truncate">
-                                      {l.email}
-                                    </div>
-                                  </div>
-                                </div>
-                                <span className="text-[10px] rounded-full border border-[#d0d5dd] px-2 py-0.5 text-[#667085] shrink-0">
-                                  {l.verification || 'Unverified'}
-                                </span>
-                              </label>
-                            ))
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                    <label className="flex items-center gap-2 pt-2 border-t border-[#eaecf0]/80 text-[#475467] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={allowRisky}
-                        onChange={(e) => setAllowRisky(e.target.checked)}
-                        className="rounded border-[#d0d5dd] accent-blue-500"
-                      />
-                      Include &quot;Risky&quot; emails (otherwise only Verified Valid leads are enrolled; Invalid &amp; Unverified are always skipped)
-                    </label>
-                    <EnrollmentReport result={enrollmentPlan} />
-                  </div>
-                </div>
-              )}
-
-              {/* STEP 2: EMAIL TEMPLATES & FOLLOW-UPS */}
-              {wizardStep === 2 && (
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-                  <div className="lg:col-span-7 space-y-4">
-                    {steps.map((step, idx) => (
-                      <div
-                        key={step.id || idx}
-                        className="rounded-xl border border-[#eaecf0] bg-[#f9fafb] p-4 space-y-3"
-                      >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-2">
-                            <span className="rounded bg-[#eaecf0] px-2 py-0.5 text-[11px] font-semibold text-[#344054]">
-                              Step {idx + 1}
-                            </span>
-                            {idx === 0 ? (
-                              <span className="text-[11px] text-[#667085]">Initial email</span>
-                            ) : (
-                              <div className="flex items-center gap-1.5 text-[11px] text-[#667085]">
-                                <span>Wait</span>
-                                <input
-                                  type="number"
-                                  min={1}
-                                  value={step.delay_days_min ?? 2}
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    setSteps((prev) =>
-                                      prev.map((s, i) =>
-                                        i === idx ? { ...s, delay_days_min: val } : s
-                                      )
-                                    );
-                                  }}
-                                  className="w-12 rounded border border-[#eaecf0] bg-[#ffffff] px-1.5 py-0.5 text-center text-[#344054]"
-                                />
-                                <span>to</span>
-                                <input
-                                  type="number"
-                                  min={1}
-                                  value={step.delay_days_max ?? 4}
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    setSteps((prev) =>
-                                      prev.map((s, i) =>
-                                        i === idx ? { ...s, delay_days_max: val } : s
-                                      )
-                                    );
-                                  }}
-                                  className="w-12 rounded border border-[#eaecf0] bg-[#ffffff] px-1.5 py-0.5 text-center text-[#344054]"
-                                />
-                                <span>days</span>
-                                <select
-                                  value={step.delay_unit || 'days'}
-                                  onChange={(e) => setSteps((prev) => prev.map((s, i) => i === idx ? { ...s, delay_unit: e.target.value } : s))}
-                                  className="rounded border border-[#eaecf0] bg-white px-1 py-0.5"
-                                >
-                                  <option value="days">days</option>
-                                  <option value="hours">hours</option>
-                                </select>
-                                <span>· Same thread</span>
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewStepNum(idx + 1)}
-                              className="text-[11px] text-blue-600 hover:text-blue-700"
-                            >
-                              Preview
-                            </button>
-                            {idx > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => removeStep(idx)}
-                                className="p-1 text-[#98a2b3] hover:text-rose-600"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {idx === 0 && (
-                          <div>
-                            <label className="block text-[11px] text-[#667085] mb-1">Subject *</label>
-                            <input
-                              value={step.subject || ''}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setSteps((prev) =>
-                                  prev.map((s, i) => (i === idx ? { ...s, subject: val } : s))
-                                );
-                              }}
-                              placeholder="Quick question for {{company|your team}}"
-                              className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-3 py-2 text-xs text-[#182230] focus:border-blue-500 focus:outline-none"
-                            />
-                          </div>
-                        )}
-
-                        <div>
-                          <label className="block text-[11px] text-[#667085] mb-1">Body *</label>
-                          <textarea
-                            rows={5}
-                            value={step.body || ''}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setSteps((prev) =>
-                                prev.map((s, i) => (i === idx ? { ...s, body: val } : s))
-                              );
-                            }}
-                            className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] p-3 font-mono text-xs text-[#182230] focus:border-blue-500 focus:outline-none"
-                          />
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#98a2b3]">
-                          <span>Insert:</span>
-                          {[
-                            '{{first_name|there}}',
-                            '{{company|your team}}',
-                            '{Hi|Hello|Hey}',
-                          ].map((token) => (
-                            <button
-                              key={token}
-                              type="button"
-                              onClick={() => {
-                                setSteps((prev) =>
-                                  prev.map((s, i) =>
-                                    i === idx
-                                      ? { ...s, body: `${s.body || ''}${s.body ? ' ' : ''}${token}` }
-                                      : s
-                                  )
-                                );
-                              }}
-                              className="rounded border border-[#eaecf0] bg-[#ffffff] px-2 py-0.5 font-mono text-[#475467] hover:border-[#d0d5dd]"
-                            >
-                              + {token}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-
-                    <button
-                      type="button"
-                      onClick={addFollowUpStep}
-                      className="w-full rounded-xl border border-dashed border-[#d0d5dd] bg-[#f9fafb]/60 py-2.5 text-xs font-medium text-[#475467] hover:border-[#d0d5dd] hover:bg-[#f9fafb] transition"
-                    >
-                      + Add Follow-up Email
-                    </button>
-                  </div>
-
-                  {/* Preview + Test Send Column */}
-                  <div className="lg:col-span-5 rounded-xl border border-[#eaecf0] bg-[#f9fafb] p-4 space-y-3.5 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-[#182230] flex items-center gap-1.5">
-                        <Eye className="h-3.5 w-3.5 text-blue-600" />
-                        Preview (Step {previewStepNum})
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handlePreview}
-                        disabled={previewLoading}
-                        className="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
-                      >
-                        {previewLoading ? 'Rendering...' : 'Render Preview'}
-                      </button>
-                    </div>
-
-                    <select
-                      value={previewLeadId}
-                      onChange={(e) => setPreviewLeadId(e.target.value)}
-                      className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-2 text-xs text-[#344054]"
-                    >
-                      <option value="">Default Sample Lead (Alex Rivera)</option>
-                      {sheetLeads
-                        .filter((lead) => {
-                          const query = previewLeadQuery.trim().toLowerCase();
-                          if (!query) return true;
-                          return `${lead.name} ${lead.email} ${lead.business}`.toLowerCase().includes(query);
-                        })
-                        .slice(0, 50)
-                        .map((l, idx) => (
-                        <option key={`${l.id}-${idx}`} value={l.id}>
-                          {l.name} ({l.email})
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      value={previewLeadQuery}
-                      onChange={(e) => setPreviewLeadQuery(e.target.value)}
-                      placeholder="Search all leads to preview"
-                      className="w-full rounded-lg border border-[#eaecf0] bg-white px-2.5 py-2 text-xs"
+                  <Field
+                    label="Physical mailing address"
+                    htmlFor="camp-address"
+                    help="Shown in the email footer for compliance."
+                  >
+                    <Input
+                      id="camp-address"
+                      placeholder="100 Main St, Austin, TX 78701"
+                      value={draft.campaign.physical_address}
+                      onChange={(e) => updateCampaign({ physical_address: e.target.value })}
                     />
+                  </Field>
 
-                    {previewResult && (
-                      <div className="rounded-lg border border-[#eaecf0] bg-[#ffffff] p-3 space-y-2 overflow-hidden">
-                        {!previewResult.ok ? (
-                          <div className="flex items-start gap-2 text-amber-700">
-                            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                            <span>
-                              Missing required variable:{' '}
-                              <code className="font-mono">
-                                {(previewResult.missingVariables || []).join(', ')}
-                              </code>
-                            </span>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="border-b border-[#eaecf0] pb-2 text-[#344054]">
-                              <span className="text-[#98a2b3]">Subject: </span>
-                              {previewResult.subject || '(threaded reply)'}
-                            </div>
-                            <pre className="whitespace-pre-wrap break-all font-sans text-xs text-[#475467] leading-relaxed">
-                              {previewResult.text}
-                            </pre>
-                          </>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Test Send */}
-                    <div className="border-t border-[#eaecf0] pt-3 space-y-2">
-                      <div className="text-[11px] font-medium text-[#667085]">
-                        Test Send {editingCampaignId ? '' : '(save draft first to send)'}
-                      </div>
-                      {inboxes.filter((i) => i.status === 'active').length > 0 && (
-                        <select
-                          value={testInboxId}
-                          onChange={(e) => setTestInboxId(e.target.value)}
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-1.5 text-xs text-[#344054]"
-                        >
-                          <option value="">Auto-select active inbox</option>
-                          {inboxes
-                            .filter((i) => i.status === 'active')
-                            .map((i) => (
-                              <option key={i.id} value={i.id}>
-                                From: {i.email} ({i.provider === 'gmail_oauth' ? 'Gmail API' : 'SMTP'})
-                              </option>
-                            ))}
-                        </select>
-                      )}
-                      <div className="flex gap-2">
-                        <input
-                          type="email"
-                          value={testEmail}
-                          onChange={(e) => setTestEmail(e.target.value)}
-                          placeholder="you@yourdomain.com"
-                          className="flex-1 rounded-lg border border-[#eaecf0] bg-[#ffffff] px-3 py-1.5 text-xs text-[#182230]"
-                        />
-                        <button
-                          type="button"
-                          onClick={handleTestSend}
-                          disabled={testSending || !testEmail.trim() || !savedCampaignId}
-                          className="inline-flex items-center gap-1 rounded-lg border border-[#d0d5dd] bg-[#f2f4f7] px-3 py-1.5 text-xs text-[#182230] hover:bg-[#eaecf0] disabled:opacity-40"
-                        >
-                          <Send className="h-3 w-3" />
-                          {testSending ? 'Sending...' : 'Send'}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
+                  <Field label="Unsubscribe link text" htmlFor="camp-unsub">
+                    <Input
+                      id="camp-unsub"
+                      value={draft.campaign.unsubscribe_text}
+                      onChange={(e) => updateCampaign({ unsubscribe_text: e.target.value })}
+                    />
+                  </Field>
                 </div>
-              )}
 
-              {/* STEP 3: SCHEDULE, SENDERS & COMPLIANCE */}
-              {wizardStep === 3 && (
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
-                  <div className="rounded-xl border border-[#eaecf0] bg-[#f9fafb] p-4 space-y-3">
-                    <h3 className="text-sm font-semibold text-[#182230]">Sender Inboxes</h3>
-                    <div className="space-y-2 max-h-44 overflow-y-auto">
-                      {inboxes.length === 0 ? (
-                        <p className="text-[#98a2b3]">
-                          No inboxes connected yet. Connect one in the Inboxes tab.
-                        </p>
-                      ) : (
-                        inboxes.map((inbox) => (
+                <label className="inline-flex items-center gap-2.5 text-[14px] font-medium text-[#0f172a] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.campaign.include_unsubscribe_footer)}
+                    onChange={(e) => updateCampaign({ include_unsubscribe_footer: e.target.checked })}
+                    className="h-4 w-4 rounded border-[#cbd5e1]"
+                  />
+                  Include visible one-click unsubscribe link in footer
+                </label>
+
+                <Field label="Sender mailboxes" error={errors.inboxes} required>
+                  {inboxes.length === 0 ? (
+                    <p className="rounded-[8px] border border-[#fde68a] bg-[#fffbeb] p-3 text-[13px] text-[#92400e]">
+                      No sender mailboxes found. Connect a mailbox in the Inboxes tab first.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {inboxes.map((inbox) => {
+                        const checked = draft.campaign.inbox_ids_json.includes(inbox.id);
+                        return (
                           <label
                             key={inbox.id}
-                            className="flex items-center justify-between rounded-lg border border-[#eaecf0] bg-[#ffffff] px-3 py-2 cursor-pointer"
+                            className={`flex items-center justify-between gap-2 rounded-[8px] border p-3 cursor-pointer ${
+                              checked ? 'border-[#155eef] bg-[#eff4ff]' : 'border-[#e2e8f0] bg-white'
+                            }`}
                           >
-                            <span className="flex items-center gap-2 text-[#344054]">
+                            <span className="flex items-center gap-2.5 min-w-0">
                               <input
                                 type="checkbox"
-                                checked={(draft.inbox_ids_json || []).includes(inbox.id)}
-                                onChange={() => toggleInbox(inbox.id)}
-                                className="rounded border-[#d0d5dd] accent-blue-500"
+                                checked={checked}
+                                onChange={() => {
+                                  const next = checked
+                                    ? draft.campaign.inbox_ids_json.filter((id) => id !== inbox.id)
+                                    : [...draft.campaign.inbox_ids_json, inbox.id];
+                                  updateCampaign({ inbox_ids_json: next });
+                                }}
+                                className="h-4 w-4 rounded border-[#cbd5e1]"
                               />
-                              {inbox.email}
+                              <span className="truncate text-[13px] font-medium text-[#0f172a]">
+                                {inbox.email}
+                              </span>
                             </span>
-                            <span className="text-[11px] text-[#98a2b3]">
-                              {inbox.provider === 'gmail_oauth' ? 'Gmail API' : 'SMTP'} · {inbox.status}
-                            </span>
+                            <Badge tone={inbox.status === 'active' ? 'green' : 'amber'}>
+                              {inbox.status}
+                            </Badge>
                           </label>
-                        ))
-                      )}
+                        );
+                      })}
                     </div>
-                    <div className="grid grid-cols-2 gap-3 pt-1">
-                      <div>
-                        <label className="block text-[#667085] mb-1">Rotation Rule</label>
-                        <select
-                          value={draft.rotation_rule}
-                          onChange={(e) => setDraft({ ...draft, rotation_rule: e.target.value })}
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-2 text-[#182230]"
-                        >
-                          <option value="round_robin">Round-Robin</option>
-                          <option value="least_used">Least Used Today</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[#667085] mb-1">Per-Inbox Daily Cap</label>
-                        <input
-                          type="number"
-                          min={1}
-                          value={draft.per_inbox_daily_cap}
-                          onChange={(e) =>
-                            setDraft({ ...draft, per_inbox_daily_cap: e.target.value })
-                          }
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-2 text-[#182230]"
-                        />
-                      </div>
-                    </div>
+                  )}
+                </Field>
+              </div>
+            ) : null}
+
+            {/* STEP 2: SEQUENCE (Live preview beside editor on desktop, tab on mobile) */}
+            {step === 2 ? (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {draft.steps.map((s, idx) => (
+                      <button
+                        key={s.step_number}
+                        type="button"
+                        onClick={() => setActiveStepIdx(idx)}
+                        className={`min-h-[34px] rounded-[8px] border px-3 text-[13px] font-semibold ${
+                          idx === activeStepIdx
+                            ? 'border-[#155eef] bg-[#eff4ff] text-[#155eef]'
+                            : 'border-[#e2e8f0] bg-white text-[#334155]'
+                        }`}
+                      >
+                        Step {s.step_number}
+                      </button>
+                    ))}
+                    <Button size="sm" variant="secondary" onClick={addFollowUpStep}>
+                      <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      Add follow-up
+                    </Button>
                   </div>
 
-                  <div className="rounded-xl border border-[#eaecf0] bg-[#f9fafb] p-4 space-y-3">
-                    <h3 className="text-sm font-semibold text-[#182230]">Sending Schedule</h3>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[#667085] mb-1">Timezone</label>
-                        <select
-                          value={draft.timezone}
-                          onChange={(e) => setDraft({ ...draft, timezone: e.target.value })}
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-2 text-[#182230]"
-                        >
-                          {COMMON_TIMEZONES.map((tz) => (
-                            <option key={tz} value={tz}>
-                              {tz}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[#667085] mb-1">Timezone Mode</label>
-                        <select
-                          value={draft.timezone_mode}
-                          onChange={(e) => setDraft({ ...draft, timezone_mode: e.target.value })}
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-2 text-[#182230]"
-                        >
-                          <option value="fixed">Fixed (Campaign TZ)</option>
-                          <option value="per_lead">Per-Lead TZ</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-[#667085] mb-1">Sending Days</label>
-                      <div className="flex flex-wrap gap-1.5">
-                        {DAYS_OF_WEEK.map((d) => {
-                          const active = (draft.sending_days_json || []).includes(d);
-                          return (
-                            <button
-                              key={d}
-                              type="button"
-                              onClick={() => toggleDay(d)}
-                              className={`px-2.5 py-1 rounded border text-[11px] font-medium ${
-                                active
-                                  ? 'border-blue-500/40 bg-blue-500/15 text-blue-700'
-                                  : 'border-[#eaecf0] bg-[#ffffff] text-[#98a2b3]'
-                              }`}
-                            >
-                              {d}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-2.5">
-                      <div>
-                        <label className="block text-[#667085] mb-1">Start</label>
-                        <input
-                          type="time"
-                          value={draft.window_start}
-                          onChange={(e) => setDraft({ ...draft, window_start: e.target.value })}
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2 py-2 text-[#182230]"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[#667085] mb-1">End</label>
-                        <input
-                          type="time"
-                          value={draft.window_end}
-                          onChange={(e) => setDraft({ ...draft, window_end: e.target.value })}
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2 py-2 text-[#182230]"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[#667085] mb-1">Daily Limit</label>
-                        <input
-                          type="number"
-                          min={1}
-                          value={draft.daily_limit}
-                          onChange={(e) => setDraft({ ...draft, daily_limit: e.target.value })}
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2 py-2 text-[#182230]"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[#667085] mb-1">Min Delay (sec)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={draft.min_delay_sec}
-                          onChange={(e) => setDraft({ ...draft, min_delay_sec: e.target.value })}
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-2 text-[#182230]"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[#667085] mb-1">Max Delay (sec)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={draft.max_delay_sec}
-                          onChange={(e) => setDraft({ ...draft, max_delay_sec: e.target.value })}
-                          className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-2 text-[#182230]"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl border border-[#eaecf0] bg-[#f9fafb] p-4 space-y-2.5">
-                    <h3 className="text-sm font-semibold text-[#182230]">Stop Rules &amp; Safety</h3>
-                    <label className="flex items-center gap-2 text-[#475467] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(draft.stop_on_reply)}
-                        onChange={(e) => setDraft({ ...draft, stop_on_reply: e.target.checked })}
-                        className="rounded border-[#d0d5dd] accent-blue-500"
-                      />
-                      Stop on reply (OOO delays next step automatically)
-                    </label>
-                    <label className="flex items-center gap-2 text-[#475467] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(draft.stop_on_bounce)}
-                        onChange={(e) => setDraft({ ...draft, stop_on_bounce: e.target.checked })}
-                        className="rounded border-[#d0d5dd] accent-blue-500"
-                      />
-                      Stop on bounce &amp; add to suppression list
-                    </label>
-                    <label className="flex items-center gap-2 text-[#475467] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(draft.stop_on_unsubscribe)}
-                        onChange={(e) =>
-                          setDraft({ ...draft, stop_on_unsubscribe: e.target.checked })
-                        }
-                        className="rounded border-[#d0d5dd] accent-blue-500"
-                      />
-                      Stop on unsubscribe &amp; add to suppression list
-                    </label>
-                    <div className="pt-1 flex items-center gap-3">
-                      <span className="text-[#667085]">Auto-pause bounce threshold (%):</span>
-                      <input
-                        type="number"
-                        step="0.5"
-                        min={1}
-                        value={draft.bounce_threshold_pct}
-                        onChange={(e) =>
-                          setDraft({ ...draft, bounce_threshold_pct: e.target.value })
-                        }
-                        className="w-20 rounded-lg border border-[#eaecf0] bg-[#ffffff] px-2.5 py-1.5 text-[#182230]"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl border border-[#eaecf0] bg-[#f9fafb] p-4 space-y-3">
-                    <h3 className="text-sm font-semibold text-[#182230]">Compliance Footer</h3>
-                    <div>
-                      <label className="block text-[#667085] mb-1">
-                        Physical Mailing Address * (required to launch)
-                      </label>
-                      <input
-                        value={draft.physical_address || ''}
-                        onChange={(e) => setDraft({ ...draft, physical_address: e.target.value })}
-                        placeholder="123 Market St, San Francisco, CA 94105"
-                        className="w-full rounded-lg border border-[#eaecf0] bg-[#ffffff] px-3 py-2 text-[#182230]"
-                      />
-                    </div>
-                    <label className="flex items-center gap-2 text-[#475467] cursor-pointer pt-1">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(draft.include_unsubscribe_footer)}
-                        onChange={(e) =>
-                          setDraft({ ...draft, include_unsubscribe_footer: e.target.checked })
-                        }
-                        className="rounded border-[#d0d5dd] accent-blue-500"
-                      />
-                      Include visible unsubscribe link in email body (List-Unsubscribe header is always sent)
-                    </label>
+                  {/* Mobile Edit/Preview switch */}
+                  <div className="inline-flex rounded-[8px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5 lg:hidden">
+                    <button
+                      type="button"
+                      onClick={() => setSeqMode('edit')}
+                      className={`inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[12px] font-semibold ${
+                        seqMode === 'edit' ? 'bg-white text-[#0f172a] shadow-2xs' : 'text-[#475569]'
+                      }`}
+                    >
+                      <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSeqMode('preview')}
+                      className={`inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[12px] font-semibold ${
+                        seqMode === 'preview' ? 'bg-white text-[#0f172a] shadow-2xs' : 'text-[#475569]'
+                      }`}
+                    >
+                      <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      Preview
+                    </button>
                   </div>
                 </div>
-              )}
 
-              {wizardStep === 4 && <label className="mb-5 block text-xs text-[#475467]">Start time (optional; your browser timezone)
-                <input type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} className="mt-2 block rounded border border-[#d0d5dd] bg-[#f5f7ff] p-2" />
-                <span className="mt-1 block text-[#98a2b3]">Leave empty to start now. Sending days and hours still apply.</span>
-              </label>}
-              {/* STEP 4: REVIEW & DONE */}
-              {wizardStep === 4 && (
-                <div className="max-w-2xl mx-auto space-y-4 text-xs">
-                  <div className="rounded-xl border border-[#eaecf0] bg-[#f9fafb] p-5 space-y-4">
-                    <h3 className="text-sm font-semibold text-[#182230]">Ready to Launch Review</h3>
+                <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                  {/* Editor Pane */}
+                  <div className={`space-y-4 ${seqMode === 'preview' ? 'hidden lg:block' : ''}`}>
+                    {activeStepIdx > 0 ? (
+                      <div className="flex flex-wrap items-end justify-between gap-3 rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc] p-3.5">
+                        <div className="grid grid-cols-2 gap-3 flex-1 min-w-[200px]">
+                          <Field label="Wait min (days)" htmlFor="step-min-d">
+                            <Input
+                              id="step-min-d"
+                              type="number"
+                              min={0}
+                              value={currentSeqStep.delay_days_min}
+                              onChange={(e) => updateStepItem(activeStepIdx, { delay_days_min: Number(e.target.value) })}
+                            />
+                          </Field>
+                          <Field label="Wait max (days)" htmlFor="step-max-d">
+                            <Input
+                              id="step-max-d"
+                              type="number"
+                              min={0}
+                              value={currentSeqStep.delay_days_max}
+                              onChange={(e) => updateStepItem(activeStepIdx, { delay_days_max: Number(e.target.value) })}
+                            />
+                          </Field>
+                        </div>
+                        <Button size="sm" variant="danger-outline" onClick={() => removeStep(activeStepIdx)}>
+                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          Remove
+                        </Button>
+                      </div>
+                    ) : null}
 
-                    <div className="divide-y divide-[#eaecf0]/80">
-                      <div className="py-2.5 flex justify-between">
-                        <span className="text-[#667085]">Campaign Name</span>
-                        <span className="font-medium text-[#182230]">
-                          {draft.name || <span className="text-rose-600">Missing name</span>}
-                        </span>
-                      </div>
-                      <div className="py-2.5 flex justify-between gap-4">
-                        <span className="text-[#667085]">Targeted Leads</span>
-                        <span className="font-medium text-[#182230] text-right">
-                          {eligibleLeadsPreview.length} matched
-                          {existingEnrolledCount > 0 ? ` (+ ${existingEnrolledCount} existing)` : ''}
-                        </span>
-                      </div>
-                      <div className="py-2.5 flex justify-between">
-                        <span className="text-[#667085]">Email Sequence</span>
-                        <span className="font-medium text-[#182230]">
-                          {steps.length} step{steps.length === 1 ? '' : 's'} (1 initial +{' '}
-                          {Math.max(0, steps.length - 1)} follow-up)
-                        </span>
-                      </div>
-                      <div className="py-2.5 flex justify-between">
-                        <span className="text-[#667085]">Sender Inboxes</span>
-                        <span
-                          className={`font-medium ${
-                            (draft.inbox_ids_json || []).length > 0
-                              ? 'text-emerald-600'
-                              : 'text-amber-600'
-                          }`}
-                        >
-                          {(draft.inbox_ids_json || []).length} selected
-                        </span>
-                      </div>
-                      <div className="py-2.5 flex justify-between">
-                        <span className="text-[#667085]">Sending Schedule</span>
-                        <span className="font-medium text-[#182230]">
-                          {(draft.sending_days_json || []).join(', ')} · {draft.window_start}–
-                          {draft.window_end} ({draft.timezone})
-                        </span>
-                      </div>
-                      <div className="py-2.5 flex justify-between">
-                        <span className="text-[#667085]">Compliance Physical Address</span>
-                        <span
-                          className={`font-medium ${
-                            draft.physical_address?.trim() ? 'text-emerald-600' : 'text-amber-600'
-                          }`}
-                        >
-                          {draft.physical_address?.trim() || 'Required before launch'}
-                        </span>
-                      </div>
+                    <Field
+                      label={activeStepIdx === 0 ? 'Subject line' : 'Subject line (leave blank to reply in same thread)'}
+                      htmlFor="step-subject"
+                      error={activeStepIdx === 0 ? errors.subject : ''}
+                      required={activeStepIdx === 0}
+                    >
+                      <Input
+                        id="step-subject"
+                        value={currentSeqStep.subject}
+                        error={activeStepIdx === 0 && Boolean(errors.subject)}
+                        placeholder={activeStepIdx === 0 ? 'Quick question for {{company|your team}}' : `Re: ${draft.steps[0]?.subject || 'Step 1 subject'}`}
+                        onChange={(e) => updateStepItem(activeStepIdx, { subject: e.target.value })}
+                      />
+                    </Field>
+
+                    <Field
+                      label="Email body"
+                      htmlFor="step-body"
+                      error={errors.body}
+                      help="Supports {{first_name|there}}, {{company|your team}}, and {Hi|Hello|Hey} spintax."
+                      required
+                    >
+                      <Textarea
+                        id="step-body"
+                        rows={8}
+                        value={currentSeqStep.body}
+                        error={Boolean(errors.body)}
+                        onChange={(e) => updateStepItem(activeStepIdx, { body: e.target.value })}
+                      />
+                    </Field>
+                  </div>
+
+                  {/* Live Preview Pane */}
+                  <div className={`rounded-[12px] border border-[#e2e8f0] bg-[#f8fafc] p-4 space-y-3 ${seqMode === 'edit' ? 'hidden lg:block' : ''}`}>
+                    <div className="flex items-center justify-between text-[12px] font-semibold text-[#475569]">
+                      <span>Live preview</span>
+                      <span>Sample: {sampleLead?.name || 'Maya Chen'}</span>
                     </div>
-                    <EnrollmentReport result={enrollmentPlan} title="Enrollment before launch" />
+                    <div className="rounded-[10px] border border-[#e2e8f0] bg-white p-4 space-y-3 text-[14px]">
+                      <div className="border-b border-[#f1f5f9] pb-2.5 text-[13px] text-[#475569] space-y-1">
+                        <div>
+                          <strong className="text-[#0f172a]">Subject:</strong>{' '}
+                          {activeStepIdx === 0
+                            ? renderLocalPreview(currentSeqStep.subject, sampleLead)
+                            : currentSeqStep.subject?.trim()
+                              ? renderLocalPreview(currentSeqStep.subject, sampleLead)
+                              : `Re: ${renderLocalPreview(draft.steps[0]?.subject, sampleLead)}`}
+                        </div>
+                      </div>
+                      <div className="whitespace-pre-wrap leading-6 text-[#0f172a]">
+                        {renderLocalPreview(currentSeqStep.body, sampleLead)}
+                      </div>
+                      {draft.campaign.include_unsubscribe_footer || draft.campaign.physical_address ? (
+                        <div className="border-t border-[#f1f5f9] pt-3 text-[12px] text-[#64748b] space-y-0.5">
+                          {draft.campaign.physical_address ? <div>{draft.campaign.physical_address}</div> : null}
+                          {draft.campaign.include_unsubscribe_footer ? (
+                            <div className="underline">{draft.campaign.unsubscribe_text || 'Unsubscribe'}</div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
-              )}
-            </>
-          )}
-        </fieldset>
+              </div>
+            ) : null}
 
-        {/* Footer Navigation */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4 border-t border-[#eaecf0]/80 bg-[#ffffff]">
-          <div>
-            {wizardStep > 1 && (
-              <button
-                type="button"
-                disabled={submitting || loading}
-                onClick={() => setWizardStep((s) => Math.max(1, s - 1))}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#eaecf0] bg-[#ffffff] px-3.5 py-2 text-xs font-medium text-[#344054] hover:bg-[#eaecf0]"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                Back
-              </button>
-            )}
-          </div>
+            {/* STEP 3: LEADS */}
+            {step === 3 ? (
+              <div className="space-y-5">
+                <label className="flex items-center gap-2.5 text-[14px] font-semibold text-[#0f172a] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={verifiedOnly}
+                    onChange={(e) => setVerifiedOnly(e.target.checked)}
+                    className="h-4 w-4 rounded border-[#cbd5e1]"
+                  />
+                  Only enroll leads marked as Valid
+                </label>
 
-          <div className="flex items-center gap-2">
-            {wizardStep < 4 ? (
-              <button
-                type="button"
-                disabled={submitting || loading || Boolean(loadError)}
-                onClick={() => goToStep(Math.min(4, wizardStep + 1))}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
-              >
-                Next
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  disabled={submitting || loading || Boolean(loadError)}
-                  onClick={() => handleFinish(false)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-[#ffffff] px-4 py-2 text-xs font-medium text-[#182230] hover:bg-[#eaecf0] disabled:opacity-50"
+                <Field
+                  label="Filter by lead lists (leave unchecked to include all lists)"
+                  help="Global suppression and active-campaign deduplication are always enforced."
                 >
-                  <Save className="h-3.5 w-3.5" />
-                  {submitting ? 'Saving...' : 'Save Draft'}
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting || loading || Boolean(loadError)}
-                  onClick={() => handleFinish(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  {submitting ? 'Launching...' : 'Save & Launch'}
-                </button>
-              </>
-            )}
-          </div>
-        </div>
+                  {availableLists.length === 0 ? (
+                    <p className="text-[13px] text-[#475569]">
+                      No named lists yet. All eligible leads ({leads.length} total in workspace) will be evaluated.
+                    </p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {availableLists.map((list) => {
+                        const checked = selectedLists.includes(list);
+                        return (
+                          <button
+                            key={list}
+                            type="button"
+                            onClick={() =>
+                              setSelectedLists((prev) =>
+                                checked ? prev.filter((x) => x !== list) : [...prev, list]
+                              )
+                            }
+                            className={`min-h-[36px] rounded-[8px] border px-3 text-[13px] font-medium ${
+                              checked
+                                ? 'border-[#155eef] bg-[#eff4ff] text-[#155eef]'
+                                : 'border-[#cbd5e1] bg-white text-[#334155]'
+                            }`}
+                          >
+                            {list}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </Field>
+
+                {previewSummary ? (
+                  <div className="rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc] p-4 grid grid-cols-2 gap-3 sm:grid-cols-3 text-[13px]">
+                    <div>
+                      <div className="text-[#475569]">Eligible to enroll</div>
+                      <div className="text-[20px] font-bold tabular-nums text-[#047857]">
+                        {previewSummary.eligible_count ?? previewSummary.enrolled_count ?? 0}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#475569]">Will be skipped</div>
+                      <div className="text-[20px] font-bold tabular-nums text-[#b45309]">
+                        {previewSummary.skipped_count ?? 0}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* STEP 4: SCHEDULE */}
+            {step === 4 ? (
+              <div className="space-y-5">
+                <Field label="Sending days" error={errors.days} required>
+                  <div className="flex flex-wrap gap-2">
+                    {DAYS_OF_WEEK.map((day) => {
+                      const active = draft.campaign.sending_days_json.includes(day);
+                      return (
+                        <button
+                          key={day}
+                          type="button"
+                          onClick={() => {
+                            const next = active
+                              ? draft.campaign.sending_days_json.filter((d) => d !== day)
+                              : [...draft.campaign.sending_days_json, day];
+                            updateCampaign({ sending_days_json: next });
+                          }}
+                          className={`min-h-[38px] min-w-[52px] rounded-[8px] border px-3 text-[13px] font-semibold ${
+                            active
+                              ? 'border-[#155eef] bg-[#eff4ff] text-[#155eef]'
+                              : 'border-[#cbd5e1] bg-white text-[#475569]'
+                          }`}
+                        >
+                          {day}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </Field>
+
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <Field label="Window start" htmlFor="sched-start">
+                    <Input
+                      id="sched-start"
+                      type="time"
+                      value={draft.campaign.window_start}
+                      onChange={(e) => updateCampaign({ window_start: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="Window end" htmlFor="sched-end">
+                    <Input
+                      id="sched-end"
+                      type="time"
+                      value={draft.campaign.window_end}
+                      onChange={(e) => updateCampaign({ window_end: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="Timezone" htmlFor="sched-tz">
+                    <Select
+                      id="sched-tz"
+                      value={draft.campaign.timezone}
+                      onChange={(e) => updateCampaign({ timezone: e.target.value })}
+                    >
+                      {COMMON_TIMEZONES.map((tz) => (
+                        <option key={tz} value={tz}>{tz}</option>
+                      ))}
+                    </Select>
+                  </Field>
+                  <Field label="Timezone mode" htmlFor="sched-tz-mode">
+                    <Select
+                      id="sched-tz-mode"
+                      value={draft.campaign.timezone_mode}
+                      onChange={(e) => updateCampaign({ timezone_mode: e.target.value })}
+                    >
+                      <option value="fixed">Fixed campaign timezone</option>
+                      <option value="lead">Use each lead’s timezone when set</option>
+                    </Select>
+                  </Field>
+                  <Field label="Campaign daily limit" htmlFor="sched-limit" error={errors.daily_limit}>
+                    <Input
+                      id="sched-limit"
+                      type="number"
+                      min={1}
+                      value={draft.campaign.daily_limit}
+                      onChange={(e) => updateCampaign({ daily_limit: Number(e.target.value) })}
+                    />
+                  </Field>
+                  <Field label="Auto-pause bounce threshold (%)" htmlFor="sched-bounce">
+                    <Input
+                      id="sched-bounce"
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={draft.campaign.bounce_threshold_pct}
+                      onChange={(e) => updateCampaign({ bounce_threshold_pct: Number(e.target.value) })}
+                    />
+                  </Field>
+                </div>
+
+                <div className="flex flex-wrap gap-5 pt-1 text-[14px] text-[#0f172a]">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.campaign.stop_on_reply)}
+                      onChange={(e) => updateCampaign({ stop_on_reply: e.target.checked })}
+                      className="h-4 w-4 rounded border-[#cbd5e1]"
+                    />
+                    Stop on human reply
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.campaign.stop_on_bounce)}
+                      onChange={(e) => updateCampaign({ stop_on_bounce: e.target.checked })}
+                      className="h-4 w-4 rounded border-[#cbd5e1]"
+                    />
+                    Stop on hard bounce
+                  </label>
+                </div>
+              </div>
+            ) : null}
+
+            {/* STEP 5: REVIEW */}
+            {step === 5 ? (
+              <div className="space-y-5">
+                <dl className="grid grid-cols-1 gap-4 rounded-[12px] border border-[#e2e8f0] bg-[#f8fafc] p-5 sm:grid-cols-2 text-[14px]">
+                  <div>
+                    <dt className="text-[12px] font-semibold uppercase tracking-wider text-[#64748b]">Campaign</dt>
+                    <dd className="mt-1 font-semibold text-[#0f172a]">{draft.campaign.name || 'Untitled'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[12px] font-semibold uppercase tracking-wider text-[#64748b]">Sender inboxes</dt>
+                    <dd className="mt-1 font-semibold text-[#0f172a]">{draft.campaign.inbox_ids_json.length} selected</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[12px] font-semibold uppercase tracking-wider text-[#64748b]">Sequence steps</dt>
+                    <dd className="mt-1 font-semibold text-[#0f172a]">{draft.steps.length} step(s)</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[12px] font-semibold uppercase tracking-wider text-[#64748b]">Schedule</dt>
+                    <dd className="mt-1 text-[#0f172a]">
+                      {draft.campaign.sending_days_json.join(', ')} · {draft.campaign.window_start}–{draft.campaign.window_end} ({draft.campaign.timezone})
+                    </dd>
+                  </div>
+                </dl>
+
+                <div className="rounded-[12px] border border-[#e2e8f0] bg-white p-4 space-y-3">
+                  <div className="text-[14px] font-semibold text-[#0f172a]">Send a [TEST] email before launching</div>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <Input
+                      type="email"
+                      placeholder="you@yourdomain.com"
+                      value={testEmail}
+                      onChange={(e) => setTestEmail(e.target.value)}
+                    />
+                    <Button
+                      variant="secondary"
+                      loading={sendingTest}
+                      disabled={!testEmail.includes('@')}
+                      onClick={handleSendTest}
+                    >
+                      <Send className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                      Send test
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </>
+        )}
       </div>
-    </div>
+    </Modal>
   );
 }
