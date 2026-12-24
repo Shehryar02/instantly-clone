@@ -329,7 +329,13 @@ export default function CampaignWizardModal({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ...draft.campaign,
-        steps: draft.steps,
+        inbox_ids: draft.campaign.inbox_ids_json,
+        sending_days: draft.campaign.sending_days_json,
+        lead_filter: buildTargetingPayload(),
+        steps: draft.steps.map((s) => ({
+          ...s,
+          variants: s.variants_json || s.variants || [],
+        })),
       }),
     });
     const data = await res.json().catch(() => ({}));
@@ -427,8 +433,10 @@ export default function CampaignWizardModal({
   const eligibleCount = previewSummary
     ? Number(previewSummary.added ?? previewSummary.eligible_count ?? previewSummary.enrolled_count ?? 0)
     : null;
+  const alreadyEnrolledCount = Number(previewSummary?.skipped?.already_in_campaign || 0);
+  const totalCampaignLeads = eligibleCount !== null ? alreadyEnrolledCount + eligibleCount : null;
   const skippedCount = previewSummary
-    ? Number(previewSummary.skipped_total ?? previewSummary.skipped_count ?? 0)
+    ? Math.max(0, Number(previewSummary.skipped_total ?? previewSummary.skipped_count ?? 0) - alreadyEnrolledCount)
     : null;
 
   const reviewWarnings = useMemo(() => {
@@ -857,8 +865,16 @@ export default function CampaignWizardModal({
 
               {previewSummary ? (
                 <div className="flex flex-wrap items-center gap-6 border-t border-[#e2e8f0] pt-4 text-[13px]">
+                  {alreadyEnrolledCount > 0 ? (
+                    <div>
+                      <div className="text-[#475569]">Already enrolled</div>
+                      <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#155eef]">
+                        {alreadyEnrolledCount}
+                      </div>
+                    </div>
+                  ) : null}
                   <div>
-                    <div className="text-[#475569]">Eligible to enroll</div>
+                    <div className="text-[#475569]">{alreadyEnrolledCount > 0 ? 'New to enroll' : 'Eligible to enroll'}</div>
                     <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#047857]">
                       {eligibleCount ?? 0}
                     </div>
@@ -1015,9 +1031,14 @@ export default function CampaignWizardModal({
                   <dd className="font-semibold text-[#0f172a] text-right">{draft.steps.length} step(s)</dd>
                 </div>
                 <div className="flex justify-between gap-4 py-2.5">
-                  <dt className="text-[#475569]">Eligible leads</dt>
+                  <dt className="text-[#475569]">Enrolled leads</dt>
                   <dd className="font-semibold text-[#0f172a] text-right">
-                    {eligibleCount !== null ? eligibleCount : leads.length}
+                    {totalCampaignLeads !== null ? totalCampaignLeads : leads.length}
+                    {alreadyEnrolledCount > 0 ? (
+                      <span className="ml-1.5 text-[12px] font-normal text-[#64748b]">
+                        ({alreadyEnrolledCount} already enrolled)
+                      </span>
+                    ) : null}
                   </dd>
                 </div>
                 <div className="flex justify-between gap-4 py-2.5">
