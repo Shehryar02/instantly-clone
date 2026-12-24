@@ -1,11 +1,16 @@
-const base = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
+import { getSiteUrl } from '../lib/site.js';
 
 export default function robots() {
+  const base = getSiteUrl();
   return {
     rules: [
-      { userAgent: '*', allow: '/', disallow: ['/api/'] },
+      {
+        userAgent: '*',
+        allow: '/',
+        disallow: ['/api/', '/dashboard', '/login'],
+      },
     ],
-    sitemap: `${base.replace(/\/$/, '')}/sitemap.xml`,
-    host: base.replace(/\/$/, ''),
+    sitemap: `${base}/sitemap.xml`,
+    host: base,
   };
 }

@@ -81,7 +81,7 @@ node -e "for (const k of ['CRON_SECRET','UNSUBSCRIBE_SECRET','CREDENTIALS_ENCRYP
 ```
 
 Edit `/etc/outreachflow/outreachflow.env` and set:
-- `DATABASE_URL="postgresql://outreachflow:STRONG_DB_PASSWORD@127.0.0.1:5432/outreachflow?schema=public"`
+- `DATABASE_URL="postgresql://outreachflow:STRONG_DB_PASSWORD@127.0.0.1:5432/outreachflow"`
 - `NEXT_PUBLIC_APP_URL=https://your-domain.com`
 - `CRON_SECRET`, `UNSUBSCRIBE_SECRET`, `CREDENTIALS_ENCRYPTION_KEY`, `SESSION_SECRET`
 - `OUTBOUND_SENDING_ENABLED=false`

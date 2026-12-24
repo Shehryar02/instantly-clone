@@ -1,296 +1,485 @@
-'use client';
-import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
-
 import Image from 'next/image';
-import { useRouter } from 'next/navigation';
-import { useConfirm } from '@/components/ConfirmationProvider';
-import { toast } from 'sonner';
-import React, { useState, useEffect, useCallback } from 'react';
+import Link from 'next/link';
+import { ArrowRight, Check, ChevronDown } from 'lucide-react';
+import SiteHeader from '@/components/SiteHeader';
+import SiteFooter from '@/components/SiteFooter';
+import LandingProductPreview from '@/components/LandingProductPreview';
 import {
-  Send,
-  Users,
-  Mail,
-  ShieldBan,
-  RefreshCw,
-  ExternalLink,
-  Play,
-  Inbox,
-} from 'lucide-react';
-import { dataChanged } from '@/components/useResource';
-import LeadsView from '@/components/LeadsView';
-import CampaignsView from '@/components/CampaignsView';
-import InboxesView from '@/components/InboxesView';
-import SuppressionView from '@/components/SuppressionView';
+  buildPageMetadata,
+  organizationSchema,
+  softwareApplicationSchema,
+  websiteSchema,
+} from '@/lib/seo';
+import { SITE_DESCRIPTION, SITE_TITLE } from '@/lib/site';
 
-const NAV_ITEMS = [
-  { id: 'campaigns', label: 'Campaigns', icon: Send },
-  { id: 'leads', label: 'Leads & Sheets', icon: Users },
-  { id: 'inboxes', label: 'Inboxes', icon: Mail },
-  { id: 'suppression', label: 'Suppression', icon: ShieldBan },
+export const metadata = buildPageMetadata({
+  title: SITE_TITLE,
+  description: SITE_DESCRIPTION,
+  path: '/',
+  ogImage: '/opengraph-image',
+  ogAlt: 'OutreachFlow — Cold email outreach software and automated follow-ups',
+});
+
+const TIMELINE_STEPS = [
+  {
+    number: '01',
+    title: 'Connect mailbox',
+    description:
+      'Add SMTP/IMAP or Gmail OAuth2 sender accounts, test credentials without sending mail, and set daily and hourly caps.',
+  },
+  {
+    number: '02',
+    title: 'Import leads',
+    description:
+      'Upload CSV or Excel files, paste contacts in bulk, or add leads by hand. Deduplicate addresses and filter by list or status.',
+  },
+  {
+    number: '03',
+    title: 'Write sequence',
+    description:
+      'Draft initial emails and follow-ups with fallback variables, spintax, and variants. Preview rendered messages and run a test send.',
+  },
+  {
+    number: '04',
+    title: 'Launch',
+    description:
+      'Start immediately or pick a scheduled time. The background worker sends within your window and stops follow-ups on replies or bounces.',
+  },
 ];
 
-export default function OutreachWorkspacePage() {
-  const router = useRouter();
-  const confirm = useConfirm();
-  const [activeNav, setActiveNav] = useState('campaigns');
+const DELIVERABILITY_CHECKLIST = [
+  {
+    title: 'No open or click tracking',
+    detail: 'OutreachFlow never adds tracking pixels or rewrites your links through redirect domains.',
+  },
+  {
+    title: 'Signed one-click unsubscribe (RFC 8058)',
+    detail: 'Supports signed List-Unsubscribe and List-Unsubscribe-Post headers plus a visible footer link and physical address.',
+  },
+  {
+    title: 'Global suppression enforced everywhere',
+    detail: 'Warm leads, hard bounces, unsubscribes, negative replies, and manual blocks are skipped before enrollment and sending.',
+  },
+  {
+    title: 'Automatic safety pauses',
+    detail: 'Campaigns pause when bounce rates cross your threshold, and inboxes pause after consecutive authentication errors.',
+  },
+  {
+    title: 'Durable PostgreSQL delivery journals',
+    detail: 'Stable Message-IDs and an advisory-locked standalone worker prevent blind resends after process restarts.',
+  },
+  {
+    title: 'DNS authentication on your sending domain',
+    detail: 'Configure SPF, DKIM, and DMARC at your DNS provider before launching campaigns from dedicated sending domains.',
+  },
+];
 
-  const [sheetsStatus, setSheetsStatus] = useState({
-    loading: true,
-    connected: false,
-    spreadsheetTitle: '',
-    remoteRowCount: 0,
-    spreadsheetUrl: '',
-    error: '',
-  });
+const FAQ_ITEMS = [
+  {
+    question: 'Does OutreachFlow track email opens or link clicks?',
+    answer:
+      'No. Open tracking pixels and click-tracking redirects are intentionally omitted. OutreachFlow reports real outcomes: sends, replies, out-of-office responses, bounces, and unsubscribes.',
+  },
+  {
+    question: 'Which email providers can I connect?',
+    answer:
+      'You can connect standard SMTP/IMAP mailboxes and Gmail accounts via OAuth2. Credentials can be tested without sending an email and are encrypted at rest with AES-256-GCM.',
+  },
+  {
+    question: 'What happens when a prospect replies or is out of office?',
+    answer:
+      'The background worker polls connected inboxes and classifies incoming messages. Human replies stop remaining follow-ups (when stop-on-reply is enabled) and record the lead. Out-of-office notices delay the next step instead of counting as a positive reply.',
+  },
+  {
+    question: 'How are bounces and unsubscribes handled?',
+    answer:
+      'Hard bounces stop the sequence and add the address to the global suppression list. Repeated soft bounces pause the lead without suppressing it. Signed one-click unsubscribes immediately suppress the recipient across all campaigns.',
+  },
+  {
+    question: 'Does OutreachFlow include a warmup network, unified inbox, or email verification?',
+    answer:
+      'No. OutreachFlow does not run a peer-to-peer warmup network, a unified inbox view, or a built-in email verification service. It includes a per-inbox gradual daily send-cap ramp, background reply and bounce polling, and filtering on verification statuses you import.',
+  },
+  {
+    question: 'How do I get an account?',
+    answer:
+      'OutreachFlow is a private workspace with no public signup. Existing workspace administrators can sign in using the Log in button with their configured email and password.',
+  },
+];
 
-  const [runningWorker, setRunningWorker] = useState(null);
-  const [workerStatus, setWorkerStatus] = useState({ loading: true, stale: true, heartbeat: null, manualExecutionEnabled: false, outboundSendingEnabled: true, persistentStateReady: true });
-
-  const refreshWorkerStatus = useCallback(async () => {
-    try {
-      const res = await fetch('/api/workers/status');
-      const data = await res.json();
-      setWorkerStatus({ loading: false, stale: Boolean(data.stale), heartbeat: data.heartbeat || null, manualExecutionEnabled: Boolean(data.manualExecutionEnabled), outboundSendingEnabled: data.outboundSendingEnabled !== false, persistentStateReady: data.persistentStateReady !== false });
-    } catch {
-      setWorkerStatus({ loading: false, stale: true, heartbeat: null, manualExecutionEnabled: false, outboundSendingEnabled: null, persistentStateReady: false });
-    }
-  }, []);
-
-  const notify = useCallback((type, text) => {
-    const options = { id: `${type}:${text}` };
-    if (type === 'ok') toast.success(text, options);
-    else toast.error(text, { ...options, duration: 6500 });
-  }, []);
-
-  const checkSheetsStatus = useCallback(async () => {
-    setSheetsStatus((prev) => ({ ...prev, loading: true }));
-    try {
-      const res = await fetch('/api/health');
-      const data = await res.json();
-      setSheetsStatus({
-        loading: false,
-        connected: Boolean(data.connected),
-        spreadsheetTitle: data.databaseName || 'PostgreSQL',
-        remoteRowCount: data.remoteRowCount || 0,
-        spreadsheetUrl: '',
-        error: errorText(data, ''),
-      });
-    } catch {
-      setSheetsStatus({
-        loading: false,
-        connected: false,
-        spreadsheetTitle: '',
-        remoteRowCount: 0,
-        spreadsheetUrl: '',
-        error: 'Unable to check database connection.',
-      });
-    }
-  }, []);
-
-  useEffect(() => {
-    Promise.resolve().then(checkSheetsStatus);
-    Promise.resolve().then(refreshWorkerStatus);
-    const timer = setInterval(refreshWorkerStatus, 20000);
-    return () => clearInterval(timer);
-  }, [checkSheetsStatus, refreshWorkerStatus]);
-
-  useEffect(() => {
-    const section = NAV_ITEMS.find((item) => item.id === activeNav)?.label || 'Campaigns';
-    document.title = `${section} | OutreachFlow`;
-  }, [activeNav]);
-
-  const triggerWorker = async (worker) => {
-    if (runningWorker || !workerStatus.manualExecutionEnabled) return;
-    if (!await confirm({ title: worker === 'scheduler' ? 'Run scheduler now?' : 'Poll inboxes now?', description: worker === 'scheduler' ? 'Eligible running campaigns may send real emails immediately.' : 'Check connected inboxes and update replies, bounces and suppression records.', confirmLabel: worker === 'scheduler' ? 'Run scheduler' : 'Poll inboxes' })) return;
-    setRunningWorker(worker);
-    try {
-      const res = await fetch('/api/workers/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ worker: worker === 'scheduler' ? 'scheduler' : 'inbox-poll' }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(res.status === 401 ? 'Sign in again, then retry.' : errorText(data, 'Worker execution failed'));
-      if (data.stats?.busy) { notify('ok', 'A worker is already running.'); return; }
-      dataChanged();
-      await checkSheetsStatus();
-      await refreshWorkerStatus();
-
-      if (worker === 'scheduler') {
-        const s = data.stats || {};
-        notify(
-          'ok',
-          `Scheduler tick complete: ${s.sent || 0} sent, ${s.skipped || 0} skipped, ${s.deferred || 0} deferred.`
-        );
-      } else {
-        const s = data.stats || {};
-        notify(
-          'ok',
-          `Inbox poll complete: ${s.replies || 0} replies, ${s.oooDelayed || 0} OOO delayed, ${s.bounces || 0} bounces.`
-        );
-      }
-    } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Worker failed');
-    } finally {
-      setRunningWorker(null);
-    }
+export default function LandingPage() {
+  const jsonLd = {
+    '@context': 'https://schema.org',
+    '@graph': [
+      organizationSchema(),
+      websiteSchema(),
+      softwareApplicationSchema(),
+    ],
   };
 
   return (
-    <div className="outreach-workspace min-h-screen text-[#182230] flex flex-col md:flex-row">
-      {/* Left Navigation Sidebar */}
-      <aside className="workspace-sidebar shrink-0 flex flex-col justify-between">
-        <div>
-          <div className="workspace-brand">
-            <Image src="/artwork/paper-plane.webp" alt="" width={42} height={42} priority className="brand-artwork" />
-            <div><h1 className="brand-name">OutreachFlow</h1><p>Cold email campaigns and follow-ups</p></div>
-          </div>
+    <div className="of-public-shell min-h-screen flex flex-col">
+      <a href="#main-content" className="of-skip-link">
+        Skip to main content
+      </a>
 
-          {/* Nav Links */}
-          <div className="nav-caption">WORKSPACE</div>
-          <nav className="workspace-nav flex md:flex-col">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeNav === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setActiveNav(item.id)}
-                  aria-current={active ? 'page' : undefined}
-                  className={`workspace-nav-item ${active ? 'is-active' : ''}`}
-                >
-                  <Icon className="h-[22px] w-[22px]" strokeWidth={1.8} />
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
-        </div>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+      />
 
-        <div className="sidebar-brand-art" aria-hidden="true">
-          <Image src="/artwork/paper-plane.webp" alt="" width={150} height={150} className="sidebar-brand-plane" />
-        </div>
-        {/* Bottom Workspace Controls */}
-        <div className="sidebar-controls space-y-3">
-          {/* Worker Triggers */}
-          <div className="worker-panel space-y-1.5">
-            <div className="text-[10px] font-medium uppercase tracking-wider text-[#98a2b3] px-1">
-              Workers
-            </div>
-            <p className={`px-1 text-[11px] ${workerStatus.stale || workerStatus.outboundSendingEnabled === false ? 'text-amber-700' : 'text-emerald-700'}`}>
-              {workerStatus.loading
-                ? 'Checking worker…'
-                : workerStatus.outboundSendingEnabled === false
-                  ? 'Outbound sending is disabled.'
-                  : workerStatus.stale
-                  ? 'Heartbeat stale. Check the worker service.'
-                  : `Worker live${workerStatus.heartbeat?.scheduler?.sent != null ? ` · last tick sent ${workerStatus.heartbeat.scheduler.sent}` : ''}`}
-            </p>
-            <button
-              onClick={() => triggerWorker('scheduler')}
-              disabled={runningWorker !== null || !workerStatus.manualExecutionEnabled}
-              className="w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[11px] text-[#475467] hover:bg-[#eaecf0]/80 disabled:opacity-50 transition"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <Play className="h-3 w-3 text-emerald-600" />
-                Run Scheduler Tick
-              </span>
-              {runningWorker === 'scheduler' && <RefreshCw className="h-3 w-3 animate-spin" />}
-            </button>
-            <button
-              onClick={() => triggerWorker('poll')}
-              disabled={runningWorker !== null || !workerStatus.manualExecutionEnabled}
-              className="w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[11px] text-[#475467] hover:bg-[#eaecf0]/80 disabled:opacity-50 transition"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <Inbox className="h-3 w-3 text-blue-600" />
-                Poll Replies &amp; Bounces
-              </span>
-              {runningWorker === 'poll' && <RefreshCw className="h-3 w-3 animate-spin" />}
-            </button>
-          </div>
+      <SiteHeader />
 
-<details className="worker-settings"><summary>Worker actions</summary>
-            <div className="mobile-worker-actions">
-              <button disabled={runningWorker !== null || !workerStatus.manualExecutionEnabled} onClick={() => triggerWorker('scheduler')}><Play size={13} /> Run scheduler</button>
-              <button disabled={runningWorker !== null || !workerStatus.manualExecutionEnabled} onClick={() => triggerWorker('poll')}><Inbox size={13} /> Poll replies</button>
-            </div>
-          </details>
-          {/* Google Sheets Connection Card */}
-          <div className="connection-panel text-[11px]">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span
-                  className={`h-2 w-2 rounded-full shrink-0 ${
-                    sheetsStatus.loading
-                      ? 'bg-[#d0d5dd]'
-                      : sheetsStatus.connected
-                        ? 'bg-emerald-400'
-                        : 'bg-amber-400'
-                  }`}
-                />
-                <span className="font-medium text-[#344054] truncate">
-                  {sheetsStatus.loading
-                    ? 'Connecting...'
-                    : sheetsStatus.connected
-                      ? sheetsStatus.spreadsheetTitle
-                      : 'DB Disconnected'}
-                </span>
-              </div>
-              <div className="flex items-center gap-1 shrink-0">
-                {sheetsStatus.spreadsheetUrl && (
-                  <a
-                    href={sheetsStatus.spreadsheetUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title="Open Google Sheet"
-                    className="p-1 text-[#667085] hover:text-[#182230]"
-                  >
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                )}
-                <button
-                  onClick={checkSheetsStatus}
-                  title="Refresh connection"
-                  className="p-1 text-[#667085] hover:text-[#182230]"
-                >
-                  <RefreshCw className={`h-3 w-3 ${sheetsStatus.loading ? 'animate-spin' : ''}`} />
-                </button>
-              </div>
-            </div>
-            {!sheetsStatus.loading && !sheetsStatus.connected && sheetsStatus.error && (
-              <p className="mt-1 text-[10px] text-amber-600/90 line-clamp-2">
-                {sheetsStatus.error}
+      <main id="main-content" className="flex-1">
+        {/* 1. Hero — Two Columns */}
+        <section className="border-b border-[#e2e8f0] bg-white py-16 lg:py-24">
+          <div className="of-container grid grid-cols-1 items-center gap-12 lg:grid-cols-12 lg:gap-12">
+            <div className="lg:col-span-5 space-y-6">
+              <h1 className="of-h1">
+                Cold email outreach software with follow-ups that stop on reply.
+              </h1>
+
+              <p className="of-body max-w-lg">
+                OutreachFlow is cold email outreach software for SMTP/IMAP and Gmail OAuth mailboxes. Thread follow-ups automatically, stop on replies and bounces, and skip tracking pixels.
               </p>
-            )}
-          </div>
-        </div>
-      </aside>
 
-      {/* Main Content Area */}
-      <main className="workspace-main flex-1 min-w-0">
-        <div className="workspace-topbar">
-          <div className="workspace-breadcrumb"><span>Workspace</span><span className="breadcrumb-separator">/</span><strong>{NAV_ITEMS.find((item) => item.id === activeNav)?.label}</strong></div>
-          <span className={`workspace-connection ${sheetsStatus.connected ? 'is-connected' : ''}`}><span />{sheetsStatus.loading ? 'Connecting to DB' : sheetsStatus.connected ? 'PostgreSQL connected' : 'DB disconnected'}</span>
-          <button
-            type="button"
-            className="text-xs text-[#667085] hover:text-[#182230]"
-            onClick={async () => {
-              await fetch('/api/auth/logout', { method: 'POST' });
-              router.push('/login');
-              router.refresh();
-            }}
-          >
-            Sign out
-          </button>
-        </div>
-        <div className="workspace-content space-y-5">
-          <div hidden={activeNav !== 'campaigns'}><CampaignsView onNotify={notify} workerStale={!workerStatus.loading && workerStatus.stale} /></div>
-          <div hidden={activeNav !== 'leads'}><LeadsView onNotify={notify} sheetsStatus={sheetsStatus} onRefreshSheetsStatus={checkSheetsStatus} /></div>
-          <div hidden={activeNav !== 'inboxes'}><InboxesView onNotify={notify} /></div>
-          <div hidden={activeNav !== 'suppression'}><SuppressionView onNotify={notify} /></div>
-        </div>
+              <div className="flex flex-wrap items-center gap-3 pt-2">
+                <Link href="/login" className="of-btn-primary">
+                  Log in
+                  <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                </Link>
+                <Link href="/how-it-works" className="of-btn-secondary">
+                  See how it works
+                </Link>
+              </div>
+            </div>
+
+            <div className="lg:col-span-7">
+              <div className="relative pt-6 sm:pt-10 pl-0 sm:pl-10">
+                <div className="hidden sm:block absolute top-0 left-0 w-[68%] h-[74%] overflow-hidden rounded-[12px] border border-[#e2e8f0]">
+                  <Image
+                    src="/images/photos/workspace-team.jpg"
+                    alt="Colleagues reviewing work on laptops around a bright office table"
+                    fill
+                    sizes="(max-width: 1024px) 60vw, 480px"
+                    className="object-cover object-center"
+                    priority
+                  />
+                </div>
+
+                <div className="relative z-10 of-media-frame">
+                  <Image
+                    src="/images/screenshots/outreachflow-campaigns-dashboard.png"
+                    alt="OutreachFlow Campaigns dashboard showing sample cold email campaigns, statuses, sent counts, replies, bounces, and unsubscribes"
+                    width={1200}
+                    height={740}
+                    sizes="(max-width: 1024px) 100vw, 680px"
+                    priority
+                    className="block h-auto w-full"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 2. Full-Width Tabbed Product Preview */}
+        <section id="preview" className="of-section scroll-mt-20 border-b border-[#e2e8f0] bg-[#f8fafc]">
+          <div className="of-container space-y-10">
+            <div className="max-w-2xl space-y-4">
+              <h2 className="of-h2">One workspace for sequences, leads, inboxes, and suppression</h2>
+              <p className="of-body">
+                Switch between the four core views to see how campaigns, imported lists, sender caps, and global suppression rules work together.
+              </p>
+            </div>
+
+            <LandingProductPreview />
+          </div>
+        </section>
+
+        {/* 3. Three Alternating Image & Text Sections */}
+        <section id="features" className="of-section scroll-mt-20 border-b border-[#e2e8f0] bg-white">
+          <div className="of-container space-y-24 lg:space-y-32">
+            {/* Feature 1: Multi-step sequences */}
+            <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-12 lg:gap-16">
+              <div className="lg:col-span-5 space-y-5">
+                <h2 className="of-h2">Multi-step sequences that stay in one thread</h2>
+                <p className="of-body">
+                  Write follow-ups with minimum and maximum day or hour delays. Each step sends from the same assigned mailbox using proper reply headers so prospects see one conversation.
+                </p>
+                <ul className="space-y-3 pt-2">
+                  {[
+                    'Fallback variables ({{first_name|there}}) and nested {spin|tax} groups',
+                    'Message variants per step with live preview before launch',
+                    'In-Reply-To, References, and Re: subjects on every follow-up',
+                    'Send a live [TEST] email before starting a campaign',
+                  ].map((item) => (
+                    <li key={item} className="flex items-start gap-3 text-[15px] leading-6 text-[#334155]">
+                      <Check className="mt-1 h-4 w-4 shrink-0 text-[#155eef]" strokeWidth={1.75} aria-hidden="true" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="pt-2">
+                  <Link
+                    href="/features/email-follow-ups"
+                    className="inline-flex items-center gap-1.5 text-[15px] font-semibold text-[#155eef] hover:text-[#1048bc]"
+                  >
+                    Explore automated email follow-ups
+                    <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                  </Link>
+                </div>
+              </div>
+              <div className="lg:col-span-7">
+                <div className="of-media-frame">
+                  <Image
+                    src="/images/screenshots/outreachflow-follow-up-sequence-builder.png"
+                    alt="OutreachFlow sequence builder showing Step 1 and threaded Step 2 follow-up with template variables and rendered sample preview"
+                    width={1200}
+                    height={740}
+                    sizes="(max-width: 1024px) 100vw, 680px"
+                    className="block h-auto w-full"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Feature 2: Reply and bounce handling */}
+            <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-12 lg:gap-16">
+              <div className="order-2 lg:order-1 lg:col-span-7">
+                <div className="of-media-frame">
+                  <Image
+                    src="/images/screenshots/outreachflow-reply-suppression-list.png"
+                    alt="OutreachFlow global suppression list showing sample warm replies, hard bounces, unsubscribes, and manual blocks"
+                    width={1200}
+                    height={740}
+                    sizes="(max-width: 1024px) 100vw, 680px"
+                    className="block h-auto w-full"
+                  />
+                </div>
+              </div>
+              <div className="order-1 lg:order-2 lg:col-span-5 space-y-5">
+                <h2 className="of-h2">Automatic reply, out-of-office, and bounce handling</h2>
+                <p className="of-body">
+                  The standalone worker polls your connected inboxes via IMAP or the Gmail API so follow-ups never land after a prospect has already answered.
+                </p>
+                <ul className="space-y-3 pt-2">
+                  {[
+                    'Stops remaining steps on human replies and logs warm leads',
+                    'Delays follow-ups on out-of-office replies instead of stopping',
+                    'Separates hard bounces (suppressed) from soft bounces (paused after repeats)',
+                    'Auto-pauses a campaign if bounce rates cross your configured limit',
+                  ].map((item) => (
+                    <li key={item} className="flex items-start gap-3 text-[15px] leading-6 text-[#334155]">
+                      <Check className="mt-1 h-4 w-4 shrink-0 text-[#155eef]" strokeWidth={1.75} aria-hidden="true" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="pt-2">
+                  <Link
+                    href="/features/reply-detection"
+                    className="inline-flex items-center gap-1.5 text-[15px] font-semibold text-[#155eef] hover:text-[#1048bc]"
+                  >
+                    See how reply and bounce detection works
+                    <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                  </Link>
+                </div>
+              </div>
+            </div>
+
+            {/* Feature 3: Multiple mailboxes with limits */}
+            <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-12 lg:gap-16">
+              <div className="lg:col-span-5 space-y-5">
+                <h2 className="of-h2">Multiple mailboxes with strict sending limits</h2>
+                <p className="of-body">
+                  Rotate outreach across SMTP/IMAP and Gmail OAuth2 accounts while pacing every send to match real business hours and mailbox caps.
+                </p>
+                <ul className="space-y-3 pt-2">
+                  {[
+                    'Round-robin inbox rotation with per-inbox daily and hourly caps',
+                    'Optional gradual daily send-cap ramp for newer mailboxes',
+                    'Randomized delays and fixed or per-lead timezone windows',
+                    'Test mailbox connectivity without sending; credentials encrypted with AES-256-GCM',
+                  ].map((item) => (
+                    <li key={item} className="flex items-start gap-3 text-[15px] leading-6 text-[#334155]">
+                      <Check className="mt-1 h-4 w-4 shrink-0 text-[#155eef]" strokeWidth={1.75} aria-hidden="true" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="pt-2">
+                  <Link
+                    href="/features/multiple-inboxes"
+                    className="inline-flex items-center gap-1.5 text-[15px] font-semibold text-[#155eef] hover:text-[#1048bc]"
+                  >
+                    Learn about inbox rotation and limits
+                    <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                  </Link>
+                </div>
+              </div>
+              <div className="lg:col-span-7">
+                <div className="of-media-frame">
+                  <Image
+                    src="/images/screenshots/outreachflow-inbox-rotation-limits.png"
+                    alt="OutreachFlow Sender Inboxes view showing sample Gmail OAuth2 and SMTP/IMAP mailboxes with daily cap ramps and connection test buttons"
+                    width={1200}
+                    height={740}
+                    sizes="(max-width: 1024px) 100vw, 680px"
+                    className="block h-auto w-full"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 4. How It Works — Numbered Timeline */}
+        <section id="how-it-works" className="of-section scroll-mt-20 border-b border-[#e2e8f0] bg-[#f8fafc]">
+          <div className="of-container space-y-12">
+            <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+              <div className="max-w-2xl space-y-4">
+                <h2 className="of-h2">How OutreachFlow runs a campaign</h2>
+                <p className="of-body">
+                  Four steps from connecting a sender mailbox to running paced follow-ups in the background.
+                </p>
+              </div>
+              <Link
+                href="/how-it-works"
+                className="inline-flex items-center gap-1.5 text-[15px] font-semibold text-[#155eef] hover:text-[#1048bc]"
+              >
+                Read the full workflow
+                <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+              </Link>
+            </div>
+
+            <ol className="relative grid grid-cols-1 gap-8 md:grid-cols-2 lg:grid-cols-4 lg:gap-0">
+              {TIMELINE_STEPS.map((step, idx) => (
+                <li
+                  key={step.number}
+                  className={`relative flex flex-col gap-3 ${
+                    idx < TIMELINE_STEPS.length - 1 ? 'lg:pr-8' : ''
+                  }`}
+                >
+                  <div className="flex items-center gap-4">
+                    <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#cbd5e1] bg-white font-mono text-[14px] font-semibold text-[#155eef]">
+                      {step.number}
+                    </span>
+                    {idx < TIMELINE_STEPS.length - 1 ? (
+                      <span
+                        aria-hidden="true"
+                        className="hidden lg:block h-px flex-1 bg-[#cbd5e1]"
+                      />
+                    ) : null}
+                  </div>
+                  <h3 className="of-h3 pt-2">{step.title}</h3>
+                  <p className="of-small text-[#334155] leading-6">{step.description}</p>
+                </li>
+              ))}
+            </ol>
+          </div>
+        </section>
+
+        {/* 5. Deliverability & Compliance — Photograph Beside Checklist */}
+        <section id="deliverability" className="of-section scroll-mt-20 border-b border-[#e2e8f0] bg-white">
+          <div className="of-container grid grid-cols-1 items-start gap-12 lg:grid-cols-12 lg:gap-16">
+            <div className="lg:col-span-5 space-y-6">
+              <div className="space-y-4">
+                <h2 className="of-h2">Built for deliverability and compliance</h2>
+                <p className="of-body">
+                  Direct sending without tracking pixels, backed by signed one-click unsubscribes, global suppression, and automatic pauses.
+                </p>
+                <div>
+                  <Link
+                    href="/deliverability"
+                    className="inline-flex items-center gap-1.5 text-[15px] font-semibold text-[#155eef] hover:text-[#1048bc]"
+                  >
+                    Review deliverability &amp; DNS setup
+                    <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                  </Link>
+                </div>
+              </div>
+
+              <div className="overflow-hidden rounded-[12px] border border-[#e2e8f0]">
+                <Image
+                  src="/images/photos/workspace-desk.jpg"
+                  alt="People working at laptops along a sunlit office table"
+                  width={1400}
+                  height={933}
+                  sizes="(max-width: 1024px) 100vw, 480px"
+                  className="block h-auto w-full object-cover"
+                />
+              </div>
+            </div>
+
+            <div className="lg:col-span-7">
+              <ul className="divide-y divide-[#e2e8f0] border-t border-b border-[#e2e8f0]">
+                {DELIVERABILITY_CHECKLIST.map((item) => (
+                  <li key={item.title} className="flex items-start gap-4 py-5">
+                    <span className="mt-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[#eff4ff] text-[#155eef]">
+                      <Check className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                    </span>
+                    <div className="space-y-1">
+                      <h3 className="text-[17px] font-semibold leading-6 text-[#0f172a]">
+                        {item.title}
+                      </h3>
+                      <p className="of-small text-[#334155]">{item.detail}</p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        {/* 6. FAQ Accordion */}
+        <section id="faq" className="of-section scroll-mt-20 bg-[#f8fafc]">
+          <div className="of-container max-w-[840px] space-y-10">
+            <div className="space-y-3">
+              <h2 className="of-h2">Frequently asked questions</h2>
+              <p className="of-body">
+                Plain answers about how OutreachFlow works and what it does not include.
+              </p>
+            </div>
+
+            <div className="of-card divide-y divide-[#e2e8f0] overflow-hidden">
+              {FAQ_ITEMS.map((item) => (
+                <details key={item.question} className="of-faq-item bg-white">
+                  <summary className="flex cursor-pointer items-center justify-between gap-4 px-6 py-5 text-left text-[17px] font-semibold leading-6 text-[#0f172a] hover:bg-[#f8fafc] focus-visible:outline-2 focus-visible:outline-[#155eef] focus-visible:-outline-offset-2">
+                    <span>{item.question}</span>
+                    <ChevronDown
+                      className="of-faq-chevron h-5 w-5 shrink-0 text-[#475569] transition-transform duration-150"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  </summary>
+                  <div className="px-6 pb-6 pt-1 text-[16px] leading-7 text-[#334155]">
+                    {item.answer}
+                  </div>
+                </details>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* 7. Final Call to Action on Navy */}
+        <section className="bg-[#0b1220] py-20 lg:py-24 text-white">
+          <div className="of-container flex flex-col items-start justify-between gap-8 md:flex-row md:items-center">
+            <div className="max-w-xl space-y-3">
+              <h2 className="of-h2 !text-white">Open your OutreachFlow workspace</h2>
+              <p className="text-[17px] leading-7 text-[#cbd5e1]">
+                Private workspace with no public signup. Log in with your administrator credentials to manage campaigns, leads, and sender inboxes.
+              </p>
+            </div>
+            <Link href="/login" className="of-btn-on-navy shrink-0">
+              Log in
+              <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+            </Link>
+          </div>
+        </section>
       </main>
+
+      <SiteFooter />
     </div>
   );
 }

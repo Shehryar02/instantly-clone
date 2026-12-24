@@ -1,41 +1,42 @@
-import { Geist, Geist_Mono } from "next/font/google";
+import { Inter, Schibsted_Grotesk } from "next/font/google";
 import "./globals.css";
-import ConfirmationProvider from "@/components/ConfirmationProvider";
-import NotificationToaster from "@/components/NotificationToaster";
+import { getSiteUrl, SITE_DESCRIPTION, SITE_NAME, SITE_TITLE } from "@/lib/site";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
+const inter = Inter({
+  variable: "--font-sans",
   subsets: ["latin"],
+  display: "swap",
 });
 
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
+const schibstedGrotesk = Schibsted_Grotesk({
+  variable: "--font-heading",
   subsets: ["latin"],
+  weight: ["500", "600", "700"],
+  display: "swap",
 });
 
-const siteUrl = (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000").replace(/\/$/, "");
-const title = "Cold Email Campaigns & Automated Follow-ups | OutreachFlow";
-const description = "OutreachFlow runs cold email campaigns: add leads, send sequences, and deliver automatic follow-ups, with a record of every send, reply, bounce, and unsubscribe.";
+const siteUrl = getSiteUrl();
 
 export const metadata = {
   metadataBase: new URL(siteUrl),
   title: {
-    default: title,
-    template: "%s | OutreachFlow",
+    default: SITE_TITLE,
+    template: `%s | ${SITE_NAME}`,
   },
-  description,
-  applicationName: "OutreachFlow",
+  description: SITE_DESCRIPTION,
+  applicationName: SITE_NAME,
   keywords: [
     "cold email",
-    "email campaigns",
+    "cold email outreach",
     "automated follow-ups",
-    "outreach software",
-    "lead sequences",
+    "email sequences",
+    "SMTP IMAP outreach",
+    "Gmail OAuth outreach",
     "email deliverability",
     "OutreachFlow",
   ],
-  authors: [{ name: "OutreachFlow" }],
-  creator: "OutreachFlow",
+  authors: [{ name: SITE_NAME }],
+  creator: SITE_NAME,
   alternates: { canonical: "/" },
   robots: {
     index: true,
@@ -50,34 +51,34 @@ export const metadata = {
   },
   icons: {
     icon: [
-      { url: "/favicon.svg", type: "image/svg+xml" },
       { url: "/icons/favicon-32.png", sizes: "32x32", type: "image/png" },
+      { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
     ],
     apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
-    shortcut: ["/favicon.svg"],
+    shortcut: ["/icons/favicon-32.png"],
   },
   manifest: "/site.webmanifest",
   openGraph: {
     type: "website",
     url: "/",
-    siteName: "OutreachFlow",
-    title,
-    description,
+    siteName: SITE_NAME,
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
     locale: "en_US",
     images: [
       {
-        url: "/artwork/blue-ribbons.png",
-        width: 1672,
-        height: 941,
-        alt: "OutreachFlow, cold email campaign workspace",
+        url: "/opengraph-image",
+        width: 1200,
+        height: 630,
+        alt: "OutreachFlow — Cold email outreach and automated follow-ups",
       },
     ],
   },
   twitter: {
     card: "summary_large_image",
-    title,
-    description,
-    images: ["/artwork/blue-ribbons.png"],
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+    images: ["/opengraph-image"],
   },
   category: "business",
 };
@@ -88,26 +89,14 @@ export const viewport = {
   initialScale: 1,
 };
 
-const jsonLd = {
-  "@context": "https://schema.org",
-  "@type": "SoftwareApplication",
-  name: "OutreachFlow",
-  applicationCategory: "BusinessApplication",
-  operatingSystem: "Web",
-  url: siteUrl,
-  description,
-  image: `${siteUrl}/icons/icon-512.png`,
-};
-
 export default function RootLayout({ children }) {
   return (
     <html
       lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      className={`${inter.variable} ${schibstedGrotesk.variable} h-full antialiased`}
     >
-      <body className="min-h-full flex flex-col bg-[#f9fafb] text-[#182230] font-sans">
-        <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
-        <ConfirmationProvider>{children}<NotificationToaster /></ConfirmationProvider>
+      <body className="min-h-full flex flex-col bg-[#ffffff] text-[#0f172a] font-sans">
+        {children}
       </body>
     </html>
   );
