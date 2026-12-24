@@ -3,13 +3,15 @@
 import React, { useMemo, useState } from 'react';
 import { Activity, RefreshCw } from 'lucide-react';
 import useResource from '@/components/useResource';
+import { queryKeys } from '@/lib/query-keys';
+import { useUrlParam } from '@/lib/url-state';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import Badge from '@/components/ui/Badge';
 import Tabs from '@/components/ui/Tabs';
 import DataTable from '@/components/ui/DataTable';
 import EmptyState from '@/components/ui/EmptyState';
-import { TableSkeleton } from '@/components/ui/Skeleton';
+import { ActivitySkeleton, useDelayedLoading } from '@/components/ui/Skeleton';
 import RequestError from '@/components/RequestError';
 
 const EVENT_TONES = {
@@ -22,9 +24,14 @@ const EVENT_TONES = {
 };
 
 export default function ActivityView() {
-  const { data: events, loading, error, refresh } = useResource('/api/activity', 'events');
+  const { data: events, loading, isFetching, error, refresh } = useResource('/api/activity', 'events', {
+    queryKey: queryKeys.activity(),
+  });
+  const showSkeleton = useDelayedLoading(loading && events.length === 0, 150);
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState('ALL');
+  const [filter, setFilter] = useUrlParam('event', 'ALL', {
+    allowedValues: ['ALL', 'sent', 'replied', 'bounced', 'unsubscribed', 'failed'],
+  });
 
   const counts = useMemo(() => {
     const map = { ALL: events.length };
@@ -119,7 +126,7 @@ export default function ActivityView() {
         title="Activity"
         description="Chronological log of the latest 200 sends, replies, bounces, and unsubscribes."
         primaryAction={
-          <Button variant="secondary" onClick={refresh} loading={loading}>
+          <Button variant="secondary" onClick={refresh} loading={isFetching}>
             <RefreshCw className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
             Refresh
           </Button>
@@ -129,7 +136,7 @@ export default function ActivityView() {
       <RequestError error={error} onRetry={refresh} />
 
       {loading && events.length === 0 ? (
-        <TableSkeleton rows={6} />
+        showSkeleton ? <ActivitySkeleton rows={6} /> : <div className="min-h-[280px]" aria-busy="true" />
       ) : (
         <DataTable
           rows={filtered}
@@ -163,8 +170,9 @@ export default function ActivityView() {
           }}
           emptyState={
             <EmptyState
+              bare
               icon={Activity}
-              title="No matching activity"
+              title={events.length === 0 ? 'No activity yet' : 'No matching activity'}
               description={
                 events.length === 0
                   ? 'Activity will appear here once campaigns begin sending or polling inboxes.'

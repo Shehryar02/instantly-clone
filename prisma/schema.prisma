@@ -230,3 +230,22 @@ model User {
 
   @@map("users")
 }
+
+model SystemAlert {
+  id          String  @id
+  type        String
+  severity    String  @default("warning")
+  title       String
+  details     String  @default("")
+  campaign_id String  @default("")
+  inbox_id    String  @default("")
+  status      String  @default("open")
+  read        Boolean @default(false)
+  first_seen  String  @default("")
+  last_seen   String  @default("")
+  occurrences Int     @default(1)
+
+  @@index([status, severity])
+  @@index([type, campaign_id, inbox_id])
+  @@map("system_alerts")
+}

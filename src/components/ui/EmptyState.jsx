@@ -1,8 +1,12 @@
 'use client';
 
-export default function EmptyState({ icon: Icon, title, description, action }) {
+export default function EmptyState({ icon: Icon, title, description, action, bare = false }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-[12px] border border-[#e2e8f0] bg-white px-6 py-14 text-center">
+    <div
+      className={`flex flex-col items-center justify-center px-6 py-14 text-center ${
+        bare ? '' : 'of-surface-card'
+      }`}
+    >
       {Icon ? (
         <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-[12px] border border-[#e2e8f0] bg-[#f8fafc] text-[#475569]">
           <Icon className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />

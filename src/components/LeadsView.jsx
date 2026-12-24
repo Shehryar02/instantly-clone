@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useConfirm } from '@/components/ConfirmationProvider';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
+import { useUrlParam } from '@/lib/url-state';
 import { VERIFICATION_OPTIONS, leadsToCsv } from '@/lib/spreadsheet';
 import { dataChanged } from '@/components/useResource';
 import RequestError from '@/components/RequestError';
@@ -22,10 +23,10 @@ import Button from '@/components/ui/Button';
 import Badge from '@/components/ui/Badge';
 import Tabs from '@/components/ui/Tabs';
 import DataTable from '@/components/ui/DataTable';
-import Modal from '@/components/ui/Modal';
+import Drawer from '@/components/ui/Drawer';
 import EmptyState from '@/components/ui/EmptyState';
 import { Field, Input, Select } from '@/components/ui/FormControls';
-import { TableSkeleton } from '@/components/ui/Skeleton';
+import { LeadsSkeleton, useDelayedLoading } from '@/components/ui/Skeleton';
 import { runWithToast } from '@/components/ui/Toast';
 import ImportFileModal from './ImportFileModal';
 import BulkPasteModal from './BulkPasteModal';
@@ -44,13 +45,17 @@ export default function LeadsView({ onNotify }) {
   const [leads, setLeads] = useState([]);
   const [campaigns, setCampaigns] = useState([]);
   const [loading, setLoading] = useState(true);
+  const showSkeleton = useDelayedLoading(loading && leads.length === 0, 150);
   const [error, setError] = useState('');
 
   const [search, setSearch] = useState('');
-  const [filterStatus, setFilterStatus] = useState('ALL');
+  const [filterStatus, setFilterStatus] = useUrlParam('verification', 'ALL', {
+    allowedValues: ['ALL', ...VERIFICATION_OPTIONS],
+  });
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [enrollCampaignId, setEnrollCampaignId] = useState('');
   const [enrolling, setEnrolling] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   // Quick-add form
   const [name, setName] = useState('');
@@ -130,6 +135,10 @@ export default function LeadsView({ onNotify }) {
     const cleaned = email.trim().toLowerCase();
     if (!cleaned || !cleaned.includes('@')) {
       setEmailError('Enter a valid email address.');
+      return;
+    }
+    if (existingEmails.has(cleaned)) {
+      setEmailError('This email address is already in your leads list.');
       return;
     }
     setEmailError('');
@@ -251,6 +260,37 @@ export default function LeadsView({ onNotify }) {
     });
   }, [leads, search, filterStatus]);
 
+  const handleBulkDelete = async () => {
+    if (selectedIds.size === 0) return;
+    const count = selectedIds.size;
+    const approved = await confirm({
+      title: `Delete ${count} selected lead${count === 1 ? '' : 's'}?`,
+      description: 'These contacts will be permanently removed from your workspace.',
+      confirmLabel: `Delete ${count} lead${count === 1 ? '' : 's'}`,
+      danger: true,
+    });
+    if (!approved) return;
+
+    setBulkDeleting(true);
+    try {
+      await runWithToast(
+        `Deleting ${count} lead${count === 1 ? '' : 's'}…`,
+        async () => {
+          for (const id of Array.from(selectedIds)) {
+            const res = await fetch(`/api/leads?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(errorText(data, 'Could not delete selected leads.'));
+          }
+          setSelectedIds(new Set());
+          dataChanged();
+        },
+        `Deleted ${count} lead${count === 1 ? '' : 's'}.`
+      );
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
   const toggleSelect = (id) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -281,10 +321,33 @@ export default function LeadsView({ onNotify }) {
     })),
   ];
 
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((l) => selectedIds.has(l.id));
+
+  const toggleSelectAllFiltered = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const l of filtered) next.delete(l.id);
+      } else {
+        for (const l of filtered) next.add(l.id);
+      }
+      return next;
+    });
+  };
+
   const columns = [
     {
       key: 'select',
-      header: '',
+      header: (
+        <input
+          type="checkbox"
+          aria-label="Select all leads"
+          checked={allFilteredSelected}
+          onChange={toggleSelectAllFiltered}
+          className="h-4 w-4 rounded border-[#cbd5e1]"
+        />
+      ),
       render: (lead) => (
         <input
           type="checkbox"
@@ -452,12 +515,22 @@ export default function LeadsView({ onNotify }) {
             <Button
               variant="primary"
               size="sm"
-              disabled={!enrollCampaignId}
+              disabled={!enrollCampaignId || bulkDeleting}
               loading={enrolling}
               onClick={handleEnrollSelected}
             >
               <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
               Enroll
+            </Button>
+            <Button
+              variant="danger-outline"
+              size="sm"
+              disabled={enrolling}
+              loading={bulkDeleting}
+              onClick={handleBulkDelete}
+            >
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Delete selected
             </Button>
           </div>
         </div>
@@ -466,7 +539,7 @@ export default function LeadsView({ onNotify }) {
       <Tabs items={tabs} value={filterStatus} onChange={setFilterStatus} ariaLabel="Filter leads by verification" />
 
       {loading && leads.length === 0 ? (
-        <TableSkeleton rows={6} />
+        showSkeleton ? <LeadsSkeleton rows={6} /> : <div className="min-h-[280px]" aria-busy="true" />
       ) : (
         <DataTable
           rows={filtered}
@@ -508,6 +581,7 @@ export default function LeadsView({ onNotify }) {
           )}
           emptyState={
             <EmptyState
+              bare
               icon={Users}
               title={leads.length === 0 ? 'No leads yet' : 'No matching leads'}
               description="Import a CSV/Excel spreadsheet, paste contacts in bulk, or add a lead above."
@@ -537,51 +611,66 @@ export default function LeadsView({ onNotify }) {
         onImport={(imported) => saveLeadsBatch(imported, 'Saving pasted leads…')}
       />
 
-      <Modal
+      {/* Lead History Right Side Drawer (420px desktop, full width mobile) */}
+      <Drawer
         open={Boolean(timelineLead)}
         onOpenChange={(next) => {
           if (!next) setTimelineLead(null);
         }}
-        title={timelineLead?.name || timelineLead?.email || 'Lead activity'}
-        description={timelineLead?.email}
-        size="md"
+        side="right"
+        title={timelineLead?.name || 'Lead history'}
+        description={timelineLead?.email || ''}
         footer={
           <Button variant="secondary" onClick={() => setTimelineLead(null)}>
             Close
           </Button>
         }
       >
-        {timeline.error ? (
-          <RequestError error={timeline.error} />
-        ) : timeline.loading ? (
-          <TableSkeleton rows={3} />
-        ) : timeline.events.length === 0 ? (
-          <EmptyState
-            icon={History}
-            title="No activity recorded"
-            description="Sends, replies, bounces, and unsubscribes for this contact will appear here."
-          />
-        ) : (
-          <ul className="divide-y divide-[#f1f5f9]">
-            {timeline.events.map((ev) => (
-              <li key={ev.id} className="py-3 space-y-1 text-[13px]">
-                <div className="flex items-center justify-between gap-2">
-                  <Badge tone={ev.event_type === 'replied' ? 'green' : ev.event_type === 'bounced' ? 'rose' : 'blue'}>
-                    {ev.event_type}
-                  </Badge>
-                  <span className="text-[12px] text-[#64748b] tabular-nums">
-                    {ev.created_at ? new Date(ev.created_at).toLocaleString() : ''}
-                  </span>
-                </div>
-                <div className="font-medium text-[#0f172a]">
-                  {ev.campaign_name || 'Campaign'} {ev.step_number ? `· Step ${ev.step_number}` : ''}
-                </div>
-                {ev.note ? <p className="text-[#475569]">{ev.note}</p> : null}
-              </li>
-            ))}
-          </ul>
-        )}
-      </Modal>
+        <div className="p-5">
+          {timeline.error ? (
+            <RequestError error={timeline.error} />
+          ) : timeline.loading ? (
+            <LeadsSkeleton rows={3} />
+          ) : timeline.events.length === 0 ? (
+            <EmptyState
+              icon={History}
+              title="No activity recorded"
+              description="Sends, replies, bounces, and suppression events for this contact will appear here."
+            />
+          ) : (
+            <ol className="relative ml-2 border-l border-[#e2e8f0] space-y-5 pl-5">
+              {timeline.events.map((ev) => (
+                <li key={ev.id} className="relative space-y-1">
+                  <span
+                    className={`absolute -left-[25px] top-1.5 h-2.5 w-2.5 rounded-full ring-4 ring-white ${
+                      ev.event_type === 'replied'
+                        ? 'bg-[#047857]'
+                        : ev.event_type === 'bounced' || ev.event_type === 'failed'
+                          ? 'bg-[#be123c]'
+                          : ev.event_type === 'unsubscribed'
+                            ? 'bg-[#d97706]'
+                            : 'bg-[#155eef]'
+                    }`}
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <Badge tone={ev.event_type === 'replied' ? 'green' : ev.event_type === 'bounced' ? 'rose' : 'blue'}>
+                      {ev.event_type}
+                    </Badge>
+                    <time className="text-[11px] text-[#64748b] tabular-nums">
+                      {ev.created_at ? new Date(ev.created_at).toLocaleString() : ''}
+                    </time>
+                  </div>
+                  <div className="text-[13px] font-semibold text-[#0f172a]">
+                    {ev.campaign_name || 'Campaign event'}
+                    {ev.step_number ? ` · Step ${ev.step_number}` : ''}
+                  </div>
+                  {ev.note ? <p className="text-[12px] text-[#475569]">{ev.note}</p> : null}
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      </Drawer>
     </div>
   );
 }

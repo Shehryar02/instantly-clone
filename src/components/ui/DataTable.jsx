@@ -27,7 +27,7 @@ export default function DataTable({
   }, [rows, safePage, pageSize]);
 
   return (
-    <div className="rounded-[12px] border border-[#e2e8f0] bg-white overflow-hidden">
+    <div className="of-surface-card overflow-hidden">
       {(onSearchChange || toolbarExtra) ? (
         <div className="flex flex-col gap-3 border-b border-[#e2e8f0] p-4 lg:flex-row lg:items-center lg:justify-between">
           {onSearchChange ? (
@@ -56,7 +56,7 @@ export default function DataTable({
       ) : null}
 
       {rows.length === 0 ? (
-        <div className="p-6">{emptyState}</div>
+        <div className="p-2">{emptyState}</div>
       ) : (
         <>
           {/* Mobile Stacked Cards (<768px) */}

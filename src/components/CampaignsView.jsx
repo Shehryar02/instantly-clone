@@ -1,8 +1,10 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   BarChart3,
+  Eye,
   Pause,
   Pencil,
   Play,
@@ -14,6 +16,8 @@ import {
 } from 'lucide-react';
 import { useConfirm } from '@/components/ConfirmationProvider';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
+import { queryKeys } from '@/lib/query-keys';
+import { useUrlParam } from '@/lib/url-state';
 import useResource, { dataChanged, useAction } from '@/components/useResource';
 import RequestError from '@/components/RequestError';
 import PageHeader from '@/components/ui/PageHeader';
@@ -22,23 +26,24 @@ import Badge from '@/components/ui/Badge';
 import Tabs from '@/components/ui/Tabs';
 import DataTable from '@/components/ui/DataTable';
 import EmptyState from '@/components/ui/EmptyState';
-import { TableSkeleton } from '@/components/ui/Skeleton';
+import { CampaignsSkeleton, useDelayedLoading } from '@/components/ui/Skeleton';
 import { runWithToast } from '@/components/ui/Toast';
 import CampaignWizardModal from './CampaignWizardModal';
 import CampaignAnalyticsModal from './CampaignAnalyticsModal';
+import CampaignPreviewModal from './CampaignPreviewModal';
 
 function statusBadge(status) {
   switch (status) {
     case 'running':
       return { label: 'Running', tone: 'green' };
     case 'scheduled':
-      return { label: 'Scheduled', tone: 'blue' };
+      return { label: 'Scheduled', tone: 'amber' };
     case 'paused':
-      return { label: 'Paused', tone: 'amber' };
+      return { label: 'Paused', tone: 'neutral' };
     case 'stopped':
       return { label: 'Stopped', tone: 'rose' };
     case 'completed':
-      return { label: 'Completed', tone: 'neutral' };
+      return { label: 'Completed', tone: 'blue' };
     default:
       return { label: 'Draft', tone: 'neutral' };
   }
@@ -46,7 +51,7 @@ function statusBadge(status) {
 
 export default function CampaignsView({ onNotify, workerStale = false, openCreateSignal = 0 }) {
   const confirm = useConfirm();
-  const [range, setRange] = useState('all');
+  const [range, setRange] = useUrlParam('range', 'all', { allowedValues: ['all', '7d', '30d', 'custom'] });
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [fromIso, setFromIso] = useState('');
@@ -62,13 +67,83 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
     return query ? `/api/campaigns?${query}` : '/api/campaigns';
   }, [range, fromDate, toDate, fromIso]);
 
-  const { data: campaigns, loading, error, refresh: loadCampaigns } = useResource(campaignUrl, 'campaigns');
+  const queryClient = useQueryClient();
+  const campaignQueryKey = useMemo(() => queryKeys.campaigns(campaignUrl), [campaignUrl]);
+  const { data: campaigns, loading, isFetching, error, refresh: loadCampaigns } = useResource(campaignUrl, 'campaigns', {
+    queryKey: campaignQueryKey,
+    refetchInterval: 30_000,
+  });
+  const showSkeleton = useDelayedLoading(loading && campaigns.length === 0, 150);
   const { pending, run } = useAction(onNotify);
+
+  const lifecycleMutation = useMutation({
+    mutationFn: async ({ id, action }) => {
+      const res = await fetch(`/api/campaigns/${id}/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(errorText(data, `Failed to ${action} campaign.`));
+      return data;
+    },
+    onMutate: async ({ id, action }) => {
+      // Optimistic updates only for safe reversible actions (pause, resume)
+      if (action !== 'pause' && action !== 'resume') return {};
+      await queryClient.cancelQueries({ queryKey: campaignQueryKey });
+      const previous = queryClient.getQueryData(campaignQueryKey);
+      const nextStatus = action === 'pause' ? 'paused' : 'running';
+      queryClient.setQueryData(campaignQueryKey, (old) =>
+        Array.isArray(old) ? old.map((c) => (c.id === id ? { ...c, status: nextStatus } : c)) : old
+      );
+      return { previous };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.previous !== undefined) {
+        queryClient.setQueryData(campaignQueryKey, ctx.previous);
+      }
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['campaigns'] });
+      queryClient.invalidateQueries({ queryKey: ['overview'] });
+      dataChanged();
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: async (camp) => {
+      const res = await fetch(`/api/campaigns/${camp.id}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(errorText(data, 'Failed to delete campaign.'));
+      return data;
+    },
+    onMutate: async (camp) => {
+      await queryClient.cancelQueries({ queryKey: campaignQueryKey });
+      const previous = queryClient.getQueryData(campaignQueryKey);
+      queryClient.setQueryData(campaignQueryKey, (old) =>
+        Array.isArray(old) ? old.filter((c) => c.id !== camp.id) : old
+      );
+      return { previous };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.previous !== undefined) {
+        queryClient.setQueryData(campaignQueryKey, ctx.previous);
+      }
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['campaigns'] });
+      queryClient.invalidateQueries({ queryKey: ['overview'] });
+      dataChanged();
+    },
+  });
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useUrlParam('status', 'ALL', {
+    allowedValues: ['ALL', 'running', 'scheduled', 'paused', 'stopped', 'draft', 'completed'],
+  });
   const [wizardOpen, setWizardOpen] = useState(false);
   const [editingCampaignId, setEditingCampaignId] = useState(null);
   const [analyticsCampaignId, setAnalyticsCampaignId] = useState(null);
+  const [previewCampaign, setPreviewCampaign] = useState(null);
 
   useEffect(() => {
     if (openCreateSignal > 0) {
@@ -97,16 +172,7 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
     return run(`lifecycle:${id}:${action}`, async () => {
       await runWithToast(
         `${action.charAt(0).toUpperCase() + action.slice(1)}ing campaign…`,
-        async () => {
-          const res = await fetch(`/api/campaigns/${id}/${action}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({}),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(errorText(data, `Failed to ${action} campaign.`));
-          dataChanged();
-        },
+        () => lifecycleMutation.mutateAsync({ id, action }),
         ({ launch: 'Campaign launched.', pause: 'Campaign paused.', resume: 'Campaign resumed.', stop: 'Campaign stopped.' })[action]
       );
     });
@@ -115,21 +181,17 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
   const handleDeleteCampaign = async (camp) => {
     const approved = await confirm({
       title: 'Delete campaign?',
-      description: `Delete "${camp.name}" and its sequence and lead progress? This cannot be undone.`,
+      description: `Delete "${camp.name}" and its sequence and lead progress permanently. This cannot be undone.`,
       confirmLabel: 'Delete campaign',
       danger: true,
+      requireConfirmText: camp.name,
     });
     if (!approved) return;
 
     return run(`delete:${camp.id}`, async () => {
       await runWithToast(
         'Deleting campaign…',
-        async () => {
-          const res = await fetch(`/api/campaigns/${camp.id}`, { method: 'DELETE' });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(errorText(data, 'Failed to delete campaign.'));
-          dataChanged();
-        },
+        () => deleteMutation.mutateAsync(camp),
         `Deleted "${camp.name}".`
       );
     });
@@ -155,6 +217,7 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
     { value: 'running', label: 'Running', count: statusCounts.running || 0 },
     { value: 'scheduled', label: 'Scheduled', count: statusCounts.scheduled || 0 },
     { value: 'paused', label: 'Paused', count: statusCounts.paused || 0 },
+    { value: 'stopped', label: 'Stopped', count: statusCounts.stopped || 0 },
     { value: 'draft', label: 'Draft', count: statusCounts.draft || 0 },
     { value: 'completed', label: 'Completed', count: statusCounts.completed || 0 },
   ];
@@ -199,6 +262,18 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
             <Square className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
           </Button>
         ) : null}
+
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={isBusy}
+          onClick={() => setPreviewCampaign(camp)}
+          title="Preview and test send"
+          aria-label={`Preview ${camp.name}`}
+        >
+          <Eye className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+          Preview
+        </Button>
 
         <Button
           size="sm"
@@ -314,7 +389,7 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
         title="Campaigns"
         description="Create multi-step cold email sequences, monitor replies, and control sending schedules."
         secondaryActions={
-          <Button variant="secondary" onClick={loadCampaigns} loading={loading}>
+          <Button variant="secondary" onClick={loadCampaigns} loading={isFetching}>
             <RefreshCw className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
             Refresh
           </Button>
@@ -383,7 +458,7 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
       </div>
 
       {loading && campaigns.length === 0 ? (
-        <TableSkeleton rows={5} />
+        showSkeleton ? <CampaignsSkeleton /> : <div className="min-h-[280px]" aria-busy="true" />
       ) : (
         <DataTable
           rows={filtered}
@@ -441,6 +516,7 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
           }}
           emptyState={
             <EmptyState
+              bare
               icon={Send}
               title={campaigns.length === 0 ? 'No campaigns yet' : 'No matching campaigns'}
               description={
@@ -482,6 +558,12 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
         isOpen={Boolean(analyticsCampaignId)}
         campaignId={analyticsCampaignId}
         onClose={() => setAnalyticsCampaignId(null)}
+      />
+
+      <CampaignPreviewModal
+        isOpen={Boolean(previewCampaign)}
+        campaign={previewCampaign}
+        onClose={() => setPreviewCampaign(null)}
       />
     </div>
   );

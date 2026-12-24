@@ -4,6 +4,8 @@ import React, { useMemo, useState } from 'react';
 import { Download, Plus, RefreshCw, ShieldBan, Trash2 } from 'lucide-react';
 import { useConfirm } from '@/components/ConfirmationProvider';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
+import { queryKeys } from '@/lib/query-keys';
+import { useUrlParam } from '@/lib/url-state';
 import useResource, { dataChanged, useAction } from '@/components/useResource';
 import { downloadSuppressionExcel } from '@/lib/spreadsheet';
 import RequestError from '@/components/RequestError';
@@ -12,9 +14,10 @@ import Button from '@/components/ui/Button';
 import Badge from '@/components/ui/Badge';
 import Tabs from '@/components/ui/Tabs';
 import DataTable from '@/components/ui/DataTable';
+import Modal from '@/components/ui/Modal';
 import EmptyState from '@/components/ui/EmptyState';
 import { Field, Input, Select } from '@/components/ui/FormControls';
-import { TableSkeleton } from '@/components/ui/Skeleton';
+import { SuppressionSkeleton, useDelayedLoading } from '@/components/ui/Skeleton';
 import { runWithToast } from '@/components/ui/Toast';
 
 const REASON_META = {
@@ -27,21 +30,31 @@ const REASON_META = {
 
 export default function SuppressionView({ onNotify }) {
   const confirm = useConfirm();
-  const { data: list, loading, error, refresh: loadList } = useResource('/api/suppression', 'suppression_list');
+  const { data: list, loading, isFetching, error, refresh: loadList } = useResource('/api/suppression', 'suppression_list', {
+    queryKey: queryKeys.suppression(),
+  });
+  const showSkeleton = useDelayedLoading(loading && list.length === 0, 150);
   const { pending, run } = useAction(onNotify);
   const [search, setSearch] = useState('');
-  const [reasonFilter, setReasonFilter] = useState('ALL');
+  const [reasonFilter, setReasonFilter] = useUrlParam('reason', 'ALL', {
+    allowedValues: ['ALL', 'warm_lead', 'bounced', 'unsubscribed', 'negative_reply', 'manual'],
+  });
   const [email, setEmail] = useState('');
   const [emailError, setEmailError] = useState('');
   const [reason, setReason] = useState('manual');
   const [details, setDetails] = useState('');
   const [adding, setAdding] = useState(false);
+  const [showAddModal, setShowAddModal] = useState(false);
 
   const handleAdd = async (e) => {
     e.preventDefault();
-    const cleaned = email.trim();
+    const cleaned = email.trim().toLowerCase();
     if (!cleaned || !cleaned.includes('@')) {
       setEmailError('Enter a valid email address.');
+      return;
+    }
+    if (list.some((item) => String(item.email || '').toLowerCase() === cleaned)) {
+      setEmailError('This email address is already on the suppression list.');
       return;
     }
     setEmailError('');
@@ -68,6 +81,7 @@ export default function SuppressionView({ onNotify }) {
             if (!res.ok) throw new Error(errorText(data, 'Could not add email to suppression list.'));
             setEmail('');
             setDetails('');
+            setShowAddModal(false);
             dataChanged();
             return data;
           },
@@ -202,39 +216,67 @@ export default function SuppressionView({ onNotify }) {
     },
   ];
 
+  const warmLeads = useMemo(() => list.filter((item) => item.reason === 'warm_lead'), [list]);
+
   return (
     <div className="space-y-6 min-w-0">
       <PageHeader
         title="Suppression"
         description="Addresses blocked across all campaigns, enrollments, and test sends."
         secondaryActions={
-          <Button variant="secondary" onClick={loadList} loading={loading}>
-            <RefreshCw className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-            Refresh
-          </Button>
+          <>
+            <Button variant="secondary" onClick={loadList} loading={isFetching}>
+              <RefreshCw className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+              Refresh
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={warmLeads.length === 0}
+              onClick={() => downloadSuppressionExcel(warmLeads)}
+            >
+              <Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+              Export Warm Leads ({warmLeads.length})
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={filtered.length === 0}
+              onClick={() => downloadSuppressionExcel(filtered)}
+            >
+              <Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+              Export Excel
+            </Button>
+          </>
         }
         primaryAction={
-          <Button
-            variant="primary"
-            disabled={filtered.length === 0}
-            onClick={() => downloadSuppressionExcel(filtered)}
-          >
-            <Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-            Export Excel
+          <Button variant="primary" onClick={() => setShowAddModal(true)}>
+            <Plus className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+            Add to suppression
           </Button>
         }
       />
 
       <RequestError error={error} onRetry={loadList} />
 
-      {/* Add to Suppression Form (2 cols desktop, 1 col mobile) */}
-      <form
-        onSubmit={handleAdd}
-        className="rounded-[12px] border border-[#e2e8f0] bg-white p-5 space-y-4"
-        noValidate
+      <Modal
+        open={showAddModal}
+        onOpenChange={(next) => {
+          setShowAddModal(next);
+          if (!next) setEmailError('');
+        }}
+        title="Add to suppression"
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setShowAddModal(false)} disabled={adding}>
+              Cancel
+            </Button>
+            <Button variant="primary" onClick={handleAdd} loading={adding}>
+              Save
+            </Button>
+          </>
+        }
       >
-        <div className="text-[15px] font-semibold text-[#0f172a]">Block an email address</div>
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <form onSubmit={handleAdd} className="space-y-4" noValidate>
           <Field label="Email address" htmlFor="suppress-email" error={emailError} required>
             <Input
               id="suppress-email"
@@ -257,7 +299,7 @@ export default function SuppressionView({ onNotify }) {
               <option value="warm_lead">Warm lead</option>
             </Select>
           </Field>
-          <Field label="Note (optional)" htmlFor="suppress-details" className="md:col-span-2">
+          <Field label="Note (optional)" htmlFor="suppress-details">
             <Input
               id="suppress-details"
               type="text"
@@ -266,19 +308,13 @@ export default function SuppressionView({ onNotify }) {
               onChange={(e) => setDetails(e.target.value)}
             />
           </Field>
-        </div>
-        <div className="flex justify-end">
-          <Button type="submit" variant="primary" loading={adding}>
-            <Plus className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-            Add to suppression
-          </Button>
-        </div>
-      </form>
+        </form>
+      </Modal>
 
       <Tabs items={tabs} value={reasonFilter} onChange={setReasonFilter} ariaLabel="Filter suppression by category" />
 
       {loading && list.length === 0 ? (
-        <TableSkeleton rows={5} />
+        showSkeleton ? <SuppressionSkeleton rows={5} /> : <div className="min-h-[280px]" aria-busy="true" />
       ) : (
         <DataTable
           rows={filtered}
@@ -314,6 +350,7 @@ export default function SuppressionView({ onNotify }) {
           }}
           emptyState={
             <EmptyState
+              bare
               icon={ShieldBan}
               title={list.length === 0 ? 'Suppression list is empty' : 'No matching suppressed addresses'}
               description="Unsubscribes, hard bounces, warm replies, and manual blocks will appear here."

@@ -1,6 +1,7 @@
 import { Inter, Schibsted_Grotesk } from "next/font/google";
 import "./globals.css";
 import NotificationToaster from "@/components/NotificationToaster";
+import QueryProvider from "@/components/QueryProvider";
 import { getSiteUrl, SITE_DESCRIPTION, SITE_NAME, SITE_TITLE } from "@/lib/site";
 
 const inter = Inter({
@@ -97,8 +98,10 @@ export default function RootLayout({ children }) {
       className={`${inter.variable} ${schibstedGrotesk.variable} h-full antialiased`}
     >
       <body className="min-h-full flex flex-col bg-[#ffffff] text-[#0f172a] font-sans">
-        {children}
-        <NotificationToaster />
+        <QueryProvider>
+          {children}
+          <NotificationToaster />
+        </QueryProvider>
       </body>
     </html>
   );

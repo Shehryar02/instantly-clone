@@ -12,6 +12,7 @@ const MODEL_BY_TABLE = {
   suppression_list: 'suppressionEntry',
   worker_state: 'workerState',
   send_log: 'sendLog',
+  system_alerts: 'systemAlert',
 };
 
 const KNOWN_TABLES = Object.keys(MODEL_BY_TABLE);
@@ -187,6 +188,21 @@ function pickModelFields(tableName, obj) {
         thread_id: String(data.thread_id || ''),
         error_message: String(data.error_message || ''),
         created_at: String(data.created_at || ''),
+      };
+    case 'system_alerts':
+      return {
+        id: data.id,
+        type: String(data.type || ''),
+        severity: String(data.severity || 'warning'),
+        title: String(data.title || ''),
+        details: String(data.details || ''),
+        campaign_id: String(data.campaign_id || ''),
+        inbox_id: String(data.inbox_id || ''),
+        status: String(data.status || 'open'),
+        read: Boolean(data.read),
+        first_seen: String(data.first_seen || ''),
+        last_seen: String(data.last_seen || ''),
+        occurrences: Number(data.occurrences ?? 1),
       };
     default:
       throw new Error(`Unknown table: ${tableName}`);

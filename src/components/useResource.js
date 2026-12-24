@@ -1,39 +1,51 @@
 'use client';
-import { useState, useEffect, useCallback, useRef } from 'react';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { requestJson } from '@/lib/api/client';
 
-export default function useResource(url, field) {
-  const [data, setData] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const request = useRef(null);
-  const refresh = useCallback(async () => {
-    request.current?.abort();
-    const controller = new AbortController();
-    request.current = controller;
-    setLoading(true);
-    setError('');
-    try {
-      const result = await requestJson(url, { signal: controller.signal });
-      if (!controller.signal.aborted) setData(result[field] || []);
-    } catch (err) {
-      if (!controller.signal.aborted) setError(err.message || 'Unable to load data');
-    } finally {
-      if (!controller.signal.aborted) setLoading(false);
-    }
-  }, [url, field]);
+/**
+ * TanStack Query backed resource hook with optional 30s polling (paused when tab is hidden).
+ * Keeps old data visible on background refresh (`isFetching`) while showing initial `loading` only on first load.
+ */
+export default function useResource(url, field, { queryKey, refetchInterval = false } = {}) {
+  const queryClient = useQueryClient();
+  const key = useMemo(() => queryKey || ['resource', url, field], [queryKey, url, field]);
+
+  const query = useQuery({
+    queryKey: key,
+    queryFn: async ({ signal }) => {
+      const result = await requestJson(url, { signal });
+      return field ? result[field] || [] : result;
+    },
+    refetchInterval,
+    refetchIntervalInBackground: false,
+  });
+
   useEffect(() => {
-    let active = true;
-    Promise.resolve().then(() => { if (active) refresh(); });
-    const onChange = () => refresh();
+    const onChange = () => {
+      queryClient.invalidateQueries({ queryKey: key });
+    };
     window.addEventListener('outreach:data-changed', onChange);
-    return () => { active = false; request.current?.abort(); window.removeEventListener('outreach:data-changed', onChange); };
-  }, [refresh]);
-  return { data, loading, error, refresh, setData };
+    return () => window.removeEventListener('outreach:data-changed', onChange);
+  }, [queryClient, key]);
+
+  const refresh = useCallback(() => query.refetch(), [query]);
+
+  return {
+    data: query.data ?? (field ? [] : null),
+    loading: query.isLoading,
+    fetching: query.isFetching,
+    isFetching: query.isFetching,
+    error: query.error ? query.error.message : '',
+    refresh,
+  };
 }
 
 export function dataChanged() {
-  window.dispatchEvent(new Event('outreach:data-changed'));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('outreach:data-changed'));
+  }
 }
 
 export function useAction(onError) {
@@ -43,9 +55,14 @@ export function useAction(onError) {
     if (busy.current) return;
     busy.current = true;
     setPending(key);
-    try { return await action(); }
-    catch (err) { onError?.('err', err.message || 'Action failed'); }
-    finally { busy.current = false; setPending(null); }
+    try {
+      return await action();
+    } catch (err) {
+      onError?.('err', err?.message || 'Action failed');
+    } finally {
+      busy.current = false;
+      setPending(null);
+    }
   };
   return { pending, run };
 }

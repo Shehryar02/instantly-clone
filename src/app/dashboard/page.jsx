@@ -1,10 +1,13 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import {
   Activity,
+  Bell,
+  Inbox,
   LayoutDashboard,
   LogOut,
   Mail,
@@ -14,20 +17,28 @@ import {
   Send,
   ShieldBan,
   Users,
-  Inbox,
 } from 'lucide-react';
-import { fetchWithTimeout as fetch, errorText, friendlyError } from '@/lib/api/client';
+import { fetchWithTimeout as fetch, errorText, requestJson } from '@/lib/api/client';
+import { queryKeys } from '@/lib/query-keys';
+import { useWorkspaceStore } from '@/lib/store/workspace-store';
+import { useUrlParam } from '@/lib/url-state';
 import { useConfirm } from '@/components/ConfirmationProvider';
 import { dataChanged } from '@/components/useResource';
 import BrandMark, { BrandLogo } from '@/components/BrandMark';
 import Drawer from '@/components/ui/Drawer';
+import ConnectionBanner from '@/components/ui/ConnectionBanner';
+import SectionErrorBoundary from '@/components/ui/SectionErrorBoundary';
+import { OverviewSkeleton } from '@/components/ui/Skeleton';
 import { notify, runWithToast } from '@/components/ui/Toast';
+import NotificationBell from '@/components/NotificationBell';
+import CriticalAlertBanner from '@/components/CriticalAlertBanner';
 import OverviewView from '@/components/OverviewView';
 import CampaignsView from '@/components/CampaignsView';
 import LeadsView from '@/components/LeadsView';
 import InboxesView from '@/components/InboxesView';
 import SuppressionView from '@/components/SuppressionView';
 import ActivityView from '@/components/ActivityView';
+import NotificationsView from '@/components/NotificationsView';
 
 const NAV_ITEMS = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -36,83 +47,111 @@ const NAV_ITEMS = [
   { id: 'inboxes', label: 'Inboxes', icon: Mail },
   { id: 'suppression', label: 'Suppression', icon: ShieldBan },
   { id: 'activity', label: 'Activity', icon: Activity },
+  { id: 'notifications', label: 'Notifications', icon: Bell },
 ];
+
+const NAV_IDS = NAV_ITEMS.map((item) => item.id);
+const SEVERITY_RANK = { info: 1, warning: 2, critical: 3 };
 
 export default function OutreachWorkspacePage() {
   const router = useRouter();
   const confirm = useConfirm();
-  const [activeNav, setActiveNav] = useState('overview');
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const queryClient = useQueryClient();
+  const [activeNav, setActiveNav] = useUrlParam('tab', 'overview', { push: true, allowedValues: NAV_IDS });
+  const drawerOpen = useWorkspaceStore((s) => s.drawerOpen);
+  const setDrawerOpen = useWorkspaceStore((s) => s.setDrawerOpen);
+  const notifPrefs = useWorkspaceStore((s) => s.notifPrefs);
+  const hydrateNotifPrefs = useWorkspaceStore((s) => s.hydrateNotifPrefs);
   const [openCreateCampaignSignal, setOpenCreateCampaignSignal] = useState(0);
-
-  const [dbStatus, setDbStatus] = useState({
-    loading: true,
-    connected: false,
-    databaseName: '',
-    error: '',
-  });
-
   const [runningWorker, setRunningWorker] = useState(null);
-  const [workerStatus, setWorkerStatus] = useState({
-    loading: true,
-    stale: false,
-    heartbeat: null,
-    manualExecutionEnabled: false,
-    outboundSendingEnabled: true,
-    persistentStateReady: true,
-  });
+  const seenAlertIdsRef = useRef(null);
 
-  const checkDbStatus = useCallback(async () => {
-    setDbStatus((prev) => ({ ...prev, loading: true }));
-    try {
+  useEffect(() => {
+    hydrateNotifPrefs();
+  }, [hydrateNotifPrefs]);
+
+  const healthQuery = useQuery({
+    queryKey: queryKeys.health(),
+    queryFn: async () => {
       const res = await fetch('/api/health');
       const data = await res.json().catch(() => ({}));
-      setDbStatus({
-        loading: false,
+      return {
         connected: Boolean(data.connected),
         databaseName: data.databaseName || 'PostgreSQL',
         error: res.ok ? '' : errorText(data, 'Database unavailable'),
-      });
-    } catch (err) {
-      setDbStatus({
-        loading: false,
-        connected: false,
-        databaseName: '',
-        error: friendlyError(err, 'Unable to check database connection.'),
-      });
-    }
-  }, []);
+      };
+    },
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
 
-  const refreshWorkerStatus = useCallback(async () => {
-    try {
+  const workerQuery = useQuery({
+    queryKey: queryKeys.workerStatus(),
+    queryFn: async () => {
       const res = await fetch('/api/workers/status');
       const data = await res.json().catch(() => ({}));
-      setWorkerStatus({
-        loading: false,
+      return {
         stale: Boolean(data.stale),
         heartbeat: data.heartbeat || null,
         manualExecutionEnabled: Boolean(data.manualExecutionEnabled),
         outboundSendingEnabled: data.outboundSendingEnabled !== false,
         persistentStateReady: data.persistentStateReady !== false,
-      });
-    } catch {
-      setWorkerStatus({
-        loading: false,
-        stale: true,
-        heartbeat: null,
-        manualExecutionEnabled: false,
-        outboundSendingEnabled: null,
-        persistentStateReady: false,
-      });
-    }
-  }, []);
+      };
+    },
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
 
+  const alertsQuery = useQuery({
+    queryKey: queryKeys.alerts('summary'),
+    queryFn: () => requestJson('/api/alerts?status=all'),
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const dbStatus = {
+    loading: healthQuery.isPending,
+    connected: Boolean(healthQuery.data?.connected),
+    databaseName: healthQuery.data?.databaseName || 'PostgreSQL',
+    error: healthQuery.data?.error || (healthQuery.error ? healthQuery.error.message : ''),
+  };
+
+  const workerStatus = {
+    loading: workerQuery.isPending,
+    stale: workerQuery.isError ? true : Boolean(workerQuery.data?.stale),
+    heartbeat: workerQuery.data?.heartbeat || null,
+    manualExecutionEnabled: Boolean(workerQuery.data?.manualExecutionEnabled),
+    outboundSendingEnabled: workerQuery.isError ? null : workerQuery.data?.outboundSendingEnabled !== false,
+    persistentStateReady: workerQuery.isError ? false : workerQuery.data?.persistentStateReady !== false,
+  };
+
+  const allAlerts = useMemo(() => alertsQuery.data?.alerts || [], [alertsQuery.data]);
+  const unreadCount = Number(alertsQuery.data?.unreadCount || 0);
+  const openCriticalAlerts = useMemo(
+    () => allAlerts.filter((a) => a.status === 'open' && a.severity === 'critical'),
+    [allAlerts]
+  );
+
+  // Toast newly arrived open alerts on subsequent 30s polls
   useEffect(() => {
-    Promise.resolve().then(checkDbStatus);
-    Promise.resolve().then(refreshWorkerStatus);
-    const timer = setInterval(refreshWorkerStatus, 20000);
-    return () => clearInterval(timer);
-  }, [checkDbStatus, refreshWorkerStatus]);
+    if (!alertsQuery.data?.alerts) return;
+    const openAlerts = alertsQuery.data.alerts.filter((a) => a.status === 'open');
+    if (seenAlertIdsRef.current === null) {
+      seenAlertIdsRef.current = new Set(openAlerts.map((a) => a.id));
+      return;
+    }
+    const minRank = SEVERITY_RANK[notifPrefs.minToastSeverity] || 2;
+    const disabled = new Set(notifPrefs.disabledTypes || []);
+    for (const alert of openAlerts) {
+      if (!seenAlertIdsRef.current.has(alert.id)) {
+        seenAlertIdsRef.current.add(alert.id);
+        const rank = SEVERITY_RANK[alert.severity] || 1;
+        if (rank >= minRank && !disabled.has(alert.type)) {
+          notify(alert.severity === 'critical' ? 'err' : 'info', alert.title);
+        }
+      }
+    }
+  }, [alertsQuery.data, notifPrefs]);
 
   useEffect(() => {
     const section = NAV_ITEMS.find((item) => item.id === activeNav)?.label || 'Workspace';
@@ -127,6 +166,39 @@ export default function OutreachWorkspacePage() {
     window.addEventListener('outreach:session-expired', onExpired);
     return () => window.removeEventListener('outreach:session-expired', onExpired);
   }, [router]);
+
+  const checkDbStatus = () => queryClient.invalidateQueries({ queryKey: queryKeys.health() });
+  const refreshAllStatus = () => {
+    queryClient.invalidateQueries({ queryKey: queryKeys.health() });
+    queryClient.invalidateQueries({ queryKey: queryKeys.workerStatus() });
+    queryClient.invalidateQueries({ queryKey: ['alerts'] });
+  };
+
+  const handleMarkAlertRead = async (id) => {
+    try {
+      await requestJson('/api/alerts', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'mark_read', id }),
+      });
+      queryClient.invalidateQueries({ queryKey: ['alerts'] });
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Unable to mark alert as read.');
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    try {
+      await requestJson('/api/alerts', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'mark_all_read' }),
+      });
+      queryClient.invalidateQueries({ queryKey: ['alerts'] });
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Unable to mark alerts as read.');
+    }
+  };
 
   const handleLogout = async () => {
     try {
@@ -171,7 +243,7 @@ export default function OutreachWorkspacePage() {
             throw new Error(res.status === 401 ? 'Your session expired. Please log in again.' : errorText(data, 'Worker execution failed.'));
           }
           dataChanged();
-          await Promise.all([checkDbStatus(), refreshWorkerStatus()]);
+          refreshAllStatus();
           return data;
         },
         (data) => {
@@ -225,7 +297,7 @@ export default function OutreachWorkspacePage() {
               aria-label="Refresh database status"
               className="rounded p-1 text-[#475569] hover:bg-[#e2e8f0] hover:text-[#0f172a]"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${dbStatus.loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+              <RefreshCw className={`h-3.5 w-3.5 ${healthQuery.isFetching ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             </button>
           </div>
           <div className="flex items-center gap-2 text-[#475569]">
@@ -300,9 +372,11 @@ export default function OutreachWorkspacePage() {
     </div>
   );
 
+  const serverDown = !healthQuery.isPending && (healthQuery.isError || !dbStatus.connected);
+
   return (
     <Tooltip.Provider delayDuration={150}>
-      <div className="min-h-[100dvh] w-full bg-[#f8fafc] text-[#0f172a] flex flex-col md:flex-row">
+      <div className="of-workspace-bg min-h-[100dvh] w-full text-[#0f172a] flex flex-col md:flex-row">
         {/* Mobile Top Bar (<768px) */}
         <header className="sticky top-0 z-30 flex h-16 shrink-0 items-center justify-between border-b border-[#e2e8f0] bg-white px-4 md:hidden">
           <div className="flex items-center gap-3 min-w-0">
@@ -316,9 +390,18 @@ export default function OutreachWorkspacePage() {
             </button>
             <BrandLogo height={26} priority />
           </div>
-          <span className="text-[13px] font-semibold text-[#334155]">
-            {NAV_ITEMS.find((i) => i.id === activeNav)?.label}
-          </span>
+          <div className="flex items-center gap-2">
+            <NotificationBell
+              alerts={allAlerts}
+              unreadCount={unreadCount}
+              onMarkAllRead={handleMarkAllRead}
+              onOpenNotifications={() => handleSelectNav('notifications')}
+              onSelectAlert={(alert) => {
+                handleMarkAlertRead(alert.id);
+                handleSelectNav(alert.inbox_id ? 'inboxes' : alert.campaign_id ? 'campaigns' : 'notifications');
+              }}
+            />
+          </div>
         </header>
 
         {/* Mobile Slide-In Drawer (<768px) */}
@@ -334,14 +417,21 @@ export default function OutreachWorkspacePage() {
                     type="button"
                     onClick={() => handleSelectNav(item.id)}
                     aria-current={active ? 'page' : undefined}
-                    className={`flex w-full min-h-[44px] items-center gap-3 rounded-[8px] px-3 text-[15px] font-medium transition-colors ${
+                    className={`flex w-full min-h-[44px] items-center justify-between gap-3 rounded-[8px] px-3 text-[15px] font-medium transition-colors ${
                       active
                         ? 'bg-[#eff4ff] text-[#155eef] font-semibold'
                         : 'text-[#334155] hover:bg-[#f8fafc] hover:text-[#0f172a]'
                     }`}
                   >
-                    <Icon className="h-5 w-5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{item.label}</span>
+                    <span className="flex items-center gap-3">
+                      <Icon className="h-5 w-5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <span>{item.label}</span>
+                    </span>
+                    {item.id === 'notifications' && unreadCount > 0 ? (
+                      <span className="inline-flex min-w-[20px] items-center justify-center rounded-full bg-[#be123c] px-1.5 py-0.5 text-[11px] font-bold text-white tabular-nums">
+                        {unreadCount > 99 ? '99+' : unreadCount}
+                      </span>
+                    ) : null}
                   </button>
                 );
               })}
@@ -351,7 +441,7 @@ export default function OutreachWorkspacePage() {
         </Drawer>
 
         {/* Tablet Icon Rail (768px–1279px) */}
-        <aside className="hidden md:flex xl:hidden sticky top-0 h-[100dvh] w-[72px] shrink-0 flex-col justify-between border-r border-[#e2e8f0] bg-white">
+        <aside className="relative z-20 hidden md:flex xl:hidden sticky top-0 h-[100dvh] w-[72px] shrink-0 flex-col justify-between border-r border-[#e2e8f0] bg-white">
           <div className="flex flex-col items-center py-4 gap-4">
             <div className="flex h-10 w-10 items-center justify-center">
               <BrandMark size={30} priority />
@@ -368,13 +458,16 @@ export default function OutreachWorkspacePage() {
                         onClick={() => handleSelectNav(item.id)}
                         aria-label={item.label}
                         aria-current={active ? 'page' : undefined}
-                        className={`flex h-11 w-11 items-center justify-center rounded-[8px] transition-colors focus-visible:outline-2 focus-visible:outline-[#155eef] ${
+                        className={`relative flex h-11 w-11 items-center justify-center rounded-[8px] transition-colors focus-visible:outline-2 focus-visible:outline-[#155eef] ${
                           active
                             ? 'bg-[#eff4ff] text-[#155eef]'
                             : 'text-[#475569] hover:bg-[#f1f5f9] hover:text-[#0f172a]'
                         }`}
                       >
                         <Icon className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
+                        {item.id === 'notifications' && unreadCount > 0 ? (
+                          <span className="absolute right-1.5 top-1.5 h-2.5 w-2.5 rounded-full bg-[#be123c] ring-2 ring-white" />
+                        ) : null}
                       </button>
                     </Tooltip.Trigger>
                     <Tooltip.Portal>
@@ -395,7 +488,7 @@ export default function OutreachWorkspacePage() {
         </aside>
 
         {/* Desktop Fixed Sidebar (1280px+) */}
-        <aside className="hidden xl:flex sticky top-0 h-[100dvh] w-[248px] shrink-0 flex-col justify-between border-r border-[#e2e8f0] bg-white">
+        <aside className="relative z-20 hidden xl:flex sticky top-0 h-[100dvh] w-[248px] shrink-0 flex-col justify-between border-r border-[#e2e8f0] bg-white">
           <div>
             <div className="flex h-16 items-center border-b border-[#f1f5f9] px-5">
               <BrandLogo height={28} priority />
@@ -410,14 +503,21 @@ export default function OutreachWorkspacePage() {
                     type="button"
                     onClick={() => handleSelectNav(item.id)}
                     aria-current={active ? 'page' : undefined}
-                    className={`flex w-full min-h-[40px] items-center gap-3 rounded-[8px] px-3 text-[14px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#155eef] ${
+                    className={`flex w-full min-h-[40px] items-center justify-between gap-3 rounded-[8px] px-3 text-[14px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#155eef] ${
                       active
                         ? 'bg-[#eff4ff] text-[#155eef] font-semibold'
                         : 'text-[#334155] hover:bg-[#f8fafc] hover:text-[#0f172a]'
                     }`}
                   >
-                    <Icon className="h-[18px] w-[18px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{item.label}</span>
+                    <span className="flex items-center gap-3">
+                      <Icon className="h-[18px] w-[18px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <span>{item.label}</span>
+                    </span>
+                    {item.id === 'notifications' && unreadCount > 0 ? (
+                      <span className="inline-flex min-w-[20px] items-center justify-center rounded-full bg-[#be123c] px-1.5 py-0.5 text-[11px] font-bold text-white tabular-nums">
+                        {unreadCount > 99 ? '99+' : unreadCount}
+                      </span>
+                    ) : null}
                   </button>
                 );
               })}
@@ -427,36 +527,81 @@ export default function OutreachWorkspacePage() {
         </aside>
 
         {/* Main Workspace Canvas */}
-        <main className="flex-1 min-w-0">
-          <div className="mx-auto w-full max-w-[1320px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8 min-w-0">
-            {activeNav === 'overview' ? (
-              <OverviewView
-                onNavigate={handleSelectNav}
-                onCreateCampaign={handleOpenCreateCampaign}
-              />
-            ) : null}
-            {activeNav === 'campaigns' ? (
-              <CampaignsView
-                onNotify={notify}
-                workerStale={!workerStatus.loading && workerStatus.stale}
-                openCreateSignal={openCreateCampaignSignal}
-              />
-            ) : null}
-            {activeNav === 'leads' ? (
-              <LeadsView
-                onNotify={notify}
-                sheetsStatus={{
-                  loading: dbStatus.loading,
-                  connected: dbStatus.connected,
-                  spreadsheetTitle: dbStatus.databaseName,
-                  error: dbStatus.error,
+        <main className="relative z-10 flex-1 min-w-0 flex flex-col">
+          {/* Desktop / Tablet Top Bar with Notification Bell */}
+          <div className="hidden md:flex sticky top-0 z-20 h-14 shrink-0 items-center justify-between border-b border-[#e2e8f0] bg-white/95 px-6 lg:px-8">
+            <div className="flex items-center gap-2 text-[13px] text-[#475569]">
+              <span className="font-semibold text-[#0f172a]">
+                {NAV_ITEMS.find((i) => i.id === activeNav)?.label}
+              </span>
+              {workerStatus.outboundSendingEnabled === false ? (
+                <span className="rounded-full border border-[#fde68a] bg-[#fffbeb] px-2.5 py-0.5 text-[11px] font-semibold text-[#92400e]">
+                  Safe mode · Outbound sending disabled
+                </span>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2">
+              <NotificationBell
+                alerts={allAlerts}
+                unreadCount={unreadCount}
+                onMarkAllRead={handleMarkAllRead}
+                onOpenNotifications={() => handleSelectNav('notifications')}
+                onSelectAlert={(alert) => {
+                  handleMarkAlertRead(alert.id);
+                  handleSelectNav(alert.inbox_id ? 'inboxes' : alert.campaign_id ? 'campaigns' : 'notifications');
                 }}
-                onRefreshSheetsStatus={checkDbStatus}
               />
-            ) : null}
-            {activeNav === 'inboxes' ? <InboxesView onNotify={notify} /> : null}
-            {activeNav === 'suppression' ? <SuppressionView onNotify={notify} /> : null}
-            {activeNav === 'activity' ? <ActivityView /> : null}
+            </div>
+          </div>
+
+          <ConnectionBanner
+            serverDown={serverDown}
+            onRetry={refreshAllStatus}
+          />
+          <CriticalAlertBanner
+            criticalAlerts={openCriticalAlerts}
+            onOpenNotifications={() => handleSelectNav('notifications')}
+          />
+
+          <div
+            key={activeNav}
+            className="of-view-enter mx-auto w-full max-w-[1320px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8 min-w-0"
+          >
+            <SectionErrorBoundary sectionName={NAV_ITEMS.find((i) => i.id === activeNav)?.label || 'Section'}>
+              <Suspense fallback={<OverviewSkeleton />}>
+                {activeNav === 'overview' ? (
+                  <OverviewView
+                    onNavigate={handleSelectNav}
+                    onCreateCampaign={handleOpenCreateCampaign}
+                  />
+                ) : null}
+                {activeNav === 'campaigns' ? (
+                  <CampaignsView
+                    onNotify={notify}
+                    workerStale={!workerStatus.loading && workerStatus.stale}
+                    openCreateSignal={openCreateCampaignSignal}
+                  />
+                ) : null}
+                {activeNav === 'leads' ? (
+                  <LeadsView
+                    onNotify={notify}
+                    sheetsStatus={{
+                      loading: dbStatus.loading,
+                      connected: dbStatus.connected,
+                      spreadsheetTitle: dbStatus.databaseName,
+                      error: dbStatus.error,
+                    }}
+                    onRefreshSheetsStatus={checkDbStatus}
+                  />
+                ) : null}
+                {activeNav === 'inboxes' ? <InboxesView onNotify={notify} /> : null}
+                {activeNav === 'suppression' ? <SuppressionView onNotify={notify} /> : null}
+                {activeNav === 'activity' ? <ActivityView /> : null}
+                {activeNav === 'notifications' ? (
+                  <NotificationsView onNavigate={handleSelectNav} />
+                ) : null}
+              </Suspense>
+            </SectionErrorBoundary>
           </div>
         </main>
       </div>

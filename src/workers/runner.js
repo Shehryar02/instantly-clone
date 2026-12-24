@@ -4,8 +4,10 @@ import { runSchedulerTick } from '../lib/campaigns/scheduler.js';
 import { runReplyBounceWorker } from '../lib/campaigns/reply-worker.js';
 import { acquireWorkerOwnership, writeHeartbeat, requestWorkerShutdown, workerMode } from '../lib/campaigns/worker-state.js';
 import { outboundSendingEnabled } from '../lib/campaigns/sending-policy.js';
+import { getSharedRepository } from '../lib/db/repository.js';
+import { evaluateSystemAlerts } from '../lib/monitoring/health-monitor.js';
 
-export function createWorkerLoop({ scheduler = runSchedulerTick, poll = runReplyBounceWorker, heartbeat = writeHeartbeat, clock = Date.now } = {}) {
+export function createWorkerLoop({ scheduler = runSchedulerTick, poll = runReplyBounceWorker, heartbeat = writeHeartbeat, monitor = null, clock = Date.now } = {}) {
   let active = null, stopping = false, lastPoll = -Infinity;
   async function cycle() {
     if (stopping || active) return;
@@ -14,8 +16,17 @@ export function createWorkerLoop({ scheduler = runSchedulerTick, poll = runReply
         if (stopping) break;
         if (section === 'inbox_poll' && clock() - lastPoll < 120_000) continue;
         if (section === 'inbox_poll') lastPoll = clock();
-        try { const stats = await operation(); await heartbeat(section, stats || {}); }
-        catch { console.error(`[${section}] operation failed; no automatic replay of uncertain deliveries`); await heartbeat(section, {}, 'Operation failed').catch(() => {}); }
+        const started = clock();
+        try {
+          const stats = await operation();
+          await heartbeat(section, { ...(stats || {}), durationMs: Math.max(0, clock() - started) });
+        } catch {
+          console.error(`[${section}] operation failed; no automatic replay of uncertain deliveries`);
+          await heartbeat(section, { durationMs: Math.max(0, clock() - started) }, 'Operation failed').catch(() => {});
+        }
+      }
+      if (!stopping && monitor) {
+        try { await monitor(); } catch { /* monitoring never blocks worker */ }
       }
     })();
     try { await active; } finally { active = null; }
@@ -39,7 +50,12 @@ export async function main() {
   if (!outboundSendingEnabled()) console.log('Outbound sending is disabled. Reconciliation and inbox diagnostics still run.');
   // Fail startup before scheduling any work if heartbeat storage is unavailable.
   await writeHeartbeat('process', { running: true, outboundSendingEnabled: outboundSendingEnabled() });
-  const worker = createWorkerLoop();
+  const worker = createWorkerLoop({
+    monitor: async () => {
+      const repo = getSharedRepository();
+      await evaluateSystemAlerts(repo);
+    },
+  });
   let stopping = false;
   const timer = setInterval(() => worker.cycle(), 60_000);
   const pulse = setInterval(() => writeHeartbeat('process', { running: true, outboundSendingEnabled: outboundSendingEnabled() }).catch(() => {}), 30_000);

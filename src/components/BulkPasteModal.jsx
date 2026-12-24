@@ -1,15 +1,16 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { ArrowRight, Download } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { normalizeVerification } from '@/lib/spreadsheet';
 import { classifyLeadRows, errorReportCsv } from '@/lib/leads/import';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
-import { Field, Textarea } from '@/components/ui/FormControls';
+import { Field, Input, Textarea } from '@/components/ui/FormControls';
 
 export default function BulkPasteModal({ isOpen, onClose, onImport }) {
   const [bulkText, setBulkText] = useState('');
+  const [listName, setListName] = useState('');
 
   const parsedPreview = useMemo(() => {
     const lines = bulkText
@@ -18,15 +19,18 @@ export default function BulkPasteModal({ isOpen, onClose, onImport }) {
       .filter(Boolean);
     const rows = lines
       .map((line) => {
-        const [rawName = '', rawBiz = '', rawEmail = '', rawVer = 'Unverified'] = line
-          .split(',')
-          .map((s) => s.trim());
+        const parts = line.split(',').map((s) => s.trim());
+        const [rawName = '', rawBiz = '', rawEmail = '', rawVer = 'Unverified'] =
+          parts.length === 1 && parts[0].includes('@')
+            ? ['', '', parts[0], 'Unverified']
+            : parts;
         if (!rawName && !rawEmail) return null;
         return {
           id: crypto.randomUUID(),
           name: rawName || rawEmail.split('@')[0] || 'Unnamed Lead',
           business: rawBiz,
           email: rawEmail.toLowerCase(),
+          list_name: listName.trim(),
           verification: normalizeVerification(rawVer, 'Unverified'),
           source: 'CSV Paste',
           synced: false,
@@ -35,7 +39,7 @@ export default function BulkPasteModal({ isOpen, onClose, onImport }) {
       })
       .filter(Boolean);
     return classifyLeadRows(rows);
-  }, [bulkText]);
+  }, [bulkText, listName]);
 
   const acceptedRows = parsedPreview.accepted;
   const rejectedRows = parsedPreview.rejected;
@@ -44,6 +48,7 @@ export default function BulkPasteModal({ isOpen, onClose, onImport }) {
     if (acceptedRows.length === 0) return;
     onImport(acceptedRows);
     setBulkText('');
+    setListName('');
     onClose();
   };
 
@@ -62,10 +67,11 @@ export default function BulkPasteModal({ isOpen, onClose, onImport }) {
       onOpenChange={(next) => {
         if (!next) onClose();
       }}
-      title="Quick paste CSV lines"
-      description="Paste one contact per line using: Name, Company, Email, Status"
-      size="md"
+      title="Bulk paste leads"
+      size="paste"
       dirty={bulkText.trim().length > 0}
+      discardTitle="Discard pasted leads?"
+      discardDescription="The contacts you pasted have not been added yet."
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>
@@ -73,42 +79,56 @@ export default function BulkPasteModal({ isOpen, onClose, onImport }) {
           </Button>
           <Button variant="primary" disabled={acceptedRows.length === 0} onClick={handleSubmit}>
             Add {acceptedRows.length} lead{acceptedRows.length === 1 ? '' : 's'}
-            <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
           </Button>
         </>
       }
     >
       <div className="space-y-4">
-        <Field
-          label="Contact lines"
-          htmlFor="bulk-paste-input"
-          help="Status defaults to Unverified if omitted. Duplicates and invalid emails are filtered automatically."
-        >
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="bulk-paste-input" className="text-[13px] font-semibold text-[#0f172a]">
+              Contacts
+            </label>
+            <span className="text-[12px] font-semibold tabular-nums text-[#155eef]">
+              {acceptedRows.length} email{acceptedRows.length === 1 ? '' : 's'} detected
+            </span>
+          </div>
+          <p className="font-mono text-[12px] text-[#475569]">
+            Format: Name, Company, Email, Status (or one email per line)
+          </p>
           <Textarea
             id="bulk-paste-input"
-            rows={8}
+            rows={9}
             value={bulkText}
             onChange={(e) => setBulkText(e.target.value)}
             placeholder={`Maya Chen, Northwind Logistics, maya@northwind.example, Valid\nDavid Okafor, Harborline Ops, david@harborline.example, Unverified`}
-            className="font-mono text-[14px]"
+            className="font-mono text-[13px] leading-6"
           />
-        </Field>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[#e2e8f0] bg-[#f8fafc] px-4 py-3 text-[13px]">
-          <span className="font-medium text-[#0f172a]">
-            {acceptedRows.length} valid lead{acceptedRows.length === 1 ? '' : 's'} ready to import
-          </span>
           {rejectedRows.length > 0 ? (
-            <button
-              type="button"
-              onClick={downloadErrors}
-              className="inline-flex items-center gap-1.5 font-semibold text-[#be123c] hover:underline"
-            >
-              <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              {rejectedRows.length} skipped — download error report
-            </button>
+            <div className="flex items-center justify-between pt-1 text-[12px]">
+              <span className="text-[#be123c]">
+                {rejectedRows.length} invalid or duplicate line{rejectedRows.length === 1 ? '' : 's'} skipped
+              </span>
+              <button
+                type="button"
+                onClick={downloadErrors}
+                className="inline-flex items-center gap-1 font-semibold text-[#155eef] hover:underline"
+              >
+                <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Error CSV
+              </button>
+            </div>
           ) : null}
         </div>
+
+        <Field label="List name (optional)" htmlFor="bulk-paste-list">
+          <Input
+            id="bulk-paste-list"
+            placeholder="e.g. Q1 Outbound Batch"
+            value={listName}
+            onChange={(e) => setListName(e.target.value)}
+          />
+        </Field>
       </div>
     </Modal>
   );
