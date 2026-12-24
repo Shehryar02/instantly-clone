@@ -287,15 +287,25 @@ export default function CampaignWizardModal({
     setStep((s) => Math.min(5, s + 1));
   };
 
+  const buildTargetingPayload = () => {
+    const payload = {
+      verification_allowed: verifiedOnly ? ['Valid'] : ['Valid', 'Risky', 'Unverified'],
+    };
+    if (selectedLists.length > 0) {
+      payload.list_names = selectedLists;
+    }
+    if (editingCampaignId) {
+      payload.campaign_id = editingCampaignId;
+    }
+    return payload;
+  };
+
   const runEnrollmentPreview = async () => {
     try {
       const res = await fetch('/api/campaigns/enrollment-preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          list_names: selectedLists,
-          verification_filter: verifiedOnly ? ['Valid'] : [],
-        }),
+        body: JSON.stringify(buildTargetingPayload()),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) setPreviewSummary(data);
@@ -326,14 +336,11 @@ export default function CampaignWizardModal({
     if (!res.ok) throw new Error(errorText(data, 'Could not save campaign.'));
     const campId = data.campaign?.id || editingCampaignId;
 
-    if (!editingCampaignId && campId && (selectedLists.length > 0 || leads.length > 0)) {
+    if (campId && (selectedLists.length > 0 || leads.length > 0)) {
       await fetch(`/api/campaigns/${campId}/leads`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          list_names: selectedLists,
-          verification_filter: verifiedOnly ? ['Valid'] : [],
-        }),
+        body: JSON.stringify(buildTargetingPayload()),
       });
     }
     return campId;
@@ -417,6 +424,13 @@ export default function CampaignWizardModal({
   const currentSeqStep = draft.steps[activeStepIdx] || draft.steps[0];
   const sampleLead = leads[0] || null;
 
+  const eligibleCount = previewSummary
+    ? Number(previewSummary.added ?? previewSummary.eligible_count ?? previewSummary.enrolled_count ?? 0)
+    : null;
+  const skippedCount = previewSummary
+    ? Number(previewSummary.skipped_total ?? previewSummary.skipped_count ?? 0)
+    : null;
+
   const reviewWarnings = useMemo(() => {
     const warnings = [];
     if (!draft.campaign.physical_address?.trim()) {
@@ -425,11 +439,11 @@ export default function CampaignWizardModal({
     if (!draft.campaign.include_unsubscribe_footer) {
       warnings.push('Visible one-click unsubscribe footer is turned off.');
     }
-    if (previewSummary && Number(previewSummary.eligible_count ?? 0) === 0) {
+    if (eligibleCount === 0 && !editingCampaignId) {
       warnings.push('0 eligible leads match your current filter. Import or verify leads before launching.');
     }
     return warnings;
-  }, [draft.campaign.physical_address, draft.campaign.include_unsubscribe_footer, previewSummary]);
+  }, [draft.campaign.physical_address, draft.campaign.include_unsubscribe_footer, eligibleCount, editingCampaignId]);
 
   const stepperHeader = (
     <ol className="flex items-center gap-1 overflow-x-auto" aria-label="Campaign setup progress">
@@ -846,13 +860,13 @@ export default function CampaignWizardModal({
                   <div>
                     <div className="text-[#475569]">Eligible to enroll</div>
                     <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#047857]">
-                      {previewSummary.eligible_count ?? previewSummary.enrolled_count ?? 0}
+                      {eligibleCount ?? 0}
                     </div>
                   </div>
                   <div>
                     <div className="text-[#475569]">Will be skipped</div>
                     <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#b45309]">
-                      {previewSummary.skipped_count ?? 0}
+                      {skippedCount ?? 0}
                     </div>
                   </div>
                 </div>
@@ -1003,7 +1017,7 @@ export default function CampaignWizardModal({
                 <div className="flex justify-between gap-4 py-2.5">
                   <dt className="text-[#475569]">Eligible leads</dt>
                   <dd className="font-semibold text-[#0f172a] text-right">
-                    {previewSummary ? (previewSummary.eligible_count ?? 0) : leads.length}
+                    {eligibleCount !== null ? eligibleCount : leads.length}
                   </dd>
                 </div>
                 <div className="flex justify-between gap-4 py-2.5">
