@@ -44,7 +44,7 @@ export default function ConnectionBanner({ serverDown = false, onRetry }) {
   return (
     <div
       role="alert"
-      className="flex flex-wrap items-center justify-between gap-3 border-b border-[#fecdd3] bg-[#fff1f2] px-4 py-2.5 text-[13px] text-[#9f1239]"
+      className="of-banner-in flex flex-wrap items-center justify-between gap-3 border-b border-[#fecdd3] bg-[#fff1f2] px-4 py-2.5 text-[13px] text-[#9f1239]"
     >
       <div className="flex items-center gap-2 font-medium">
         <WifiOff className="h-4 w-4 shrink-0 text-[#be123c]" strokeWidth={1.75} aria-hidden="true" />

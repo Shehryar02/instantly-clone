@@ -18,6 +18,7 @@ import { useConfirm } from '@/components/ConfirmationProvider';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
 import { queryKeys } from '@/lib/query-keys';
 import { useUrlParam } from '@/lib/url-state';
+import { useNewRowIds } from '@/lib/motion';
 import useResource, { dataChanged, useAction } from '@/components/useResource';
 import RequestError from '@/components/RequestError';
 import PageHeader from '@/components/ui/PageHeader';
@@ -26,6 +27,7 @@ import Badge from '@/components/ui/Badge';
 import Tabs from '@/components/ui/Tabs';
 import DataTable from '@/components/ui/DataTable';
 import EmptyState from '@/components/ui/EmptyState';
+import { Input } from '@/components/ui/FormControls';
 import { CampaignsSkeleton, useDelayedLoading } from '@/components/ui/Skeleton';
 import { runWithToast } from '@/components/ui/Toast';
 import CampaignWizardModal from './CampaignWizardModal';
@@ -49,7 +51,12 @@ function statusBadge(status) {
   }
 }
 
-export default function CampaignsView({ onNotify, workerStale = false, openCreateSignal = 0 }) {
+export default function CampaignsView({
+  onNotify,
+  workerStale = false,
+  outboundSendingEnabled = true,
+  openCreateSignal = 0,
+}) {
   const confirm = useConfirm();
   const [range, setRange] = useUrlParam('range', 'all', { allowedValues: ['all', '7d', '30d', 'custom'] });
   const [fromDate, setFromDate] = useState('');
@@ -74,6 +81,7 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
     refetchInterval: 30_000,
   });
   const showSkeleton = useDelayedLoading(loading && campaigns.length === 0, 150);
+  const newCampaignIds = useNewRowIds(campaigns, (c) => c.id, loading);
   const { pending, run } = useAction(onNotify);
 
   const lifecycleMutation = useMutation({
@@ -173,7 +181,14 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
       await runWithToast(
         `${action.charAt(0).toUpperCase() + action.slice(1)}ing campaign…`,
         () => lifecycleMutation.mutateAsync({ id, action }),
-        ({ launch: 'Campaign launched.', pause: 'Campaign paused.', resume: 'Campaign resumed.', stop: 'Campaign stopped.' })[action]
+        ({
+          launch: outboundSendingEnabled
+            ? 'Campaign launched.'
+            : 'Campaign set to running (safe mode: outbound sending is disabled on the server).',
+          pause: 'Campaign paused.',
+          resume: 'Campaign resumed.',
+          stop: 'Campaign stopped.',
+        })[action]
       );
     });
   };
@@ -438,19 +453,19 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
           />
           {range === 'custom' ? (
             <div className="flex flex-wrap items-center gap-2 text-[13px] text-[#334155]">
-              <input
+              <Input
                 type="date"
                 aria-label="From date"
                 value={fromDate}
                 onChange={(e) => setFromDate(e.target.value)}
-                className="min-h-[36px] rounded-[8px] border border-[#cbd5e1] bg-white px-2.5 text-[13px]"
+                className="!w-auto"
               />
-              <input
+              <Input
                 type="date"
                 aria-label="To date"
                 value={toDate}
                 onChange={(e) => setToDate(e.target.value)}
-                className="min-h-[36px] rounded-[8px] border border-[#cbd5e1] bg-white px-2.5 text-[13px]"
+                className="!w-auto"
               />
             </div>
           ) : null}
@@ -460,9 +475,11 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
       {loading && campaigns.length === 0 ? (
         showSkeleton ? <CampaignsSkeleton /> : <div className="min-h-[280px]" aria-busy="true" />
       ) : (
+        <div className="of-content-reveal">
         <DataTable
           rows={filtered}
           columns={columns}
+          newRowIds={newCampaignIds}
           searchValue={search}
           onSearchChange={setSearch}
           searchPlaceholder="Search campaigns…"
@@ -541,11 +558,13 @@ export default function CampaignsView({ onNotify, workerStale = false, openCreat
             />
           }
         />
+        </div>
       )}
 
       <CampaignWizardModal
         isOpen={wizardOpen}
         editingCampaignId={editingCampaignId}
+        outboundSendingEnabled={outboundSendingEnabled}
         onClose={() => setWizardOpen(false)}
         onCompleted={() => {
           setWizardOpen(false);

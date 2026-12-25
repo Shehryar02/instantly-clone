@@ -6,6 +6,7 @@ import { useConfirm } from '@/components/ConfirmationProvider';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
 import { queryKeys } from '@/lib/query-keys';
 import { useUrlParam } from '@/lib/url-state';
+import { useNewRowIds } from '@/lib/motion';
 import useResource, { dataChanged, useAction } from '@/components/useResource';
 import { downloadSuppressionExcel } from '@/lib/spreadsheet';
 import RequestError from '@/components/RequestError';
@@ -34,6 +35,7 @@ export default function SuppressionView({ onNotify }) {
     queryKey: queryKeys.suppression(),
   });
   const showSkeleton = useDelayedLoading(loading && list.length === 0, 150);
+  const newSuppressionIds = useNewRowIds(list, (item) => item.id, loading);
   const { pending, run } = useAction(onNotify);
   const [search, setSearch] = useState('');
   const [reasonFilter, setReasonFilter] = useUrlParam('reason', 'ALL', {
@@ -158,9 +160,10 @@ export default function SuppressionView({ onNotify }) {
     {
       key: 'email',
       header: 'Email',
+      className: 'min-w-[200px]',
       render: (item) => (
         <div className="min-w-0">
-          <div className="font-semibold text-[#0f172a] break-all">{item.email}</div>
+          <div className="font-semibold text-[#0f172a] [overflow-wrap:anywhere]">{item.email}</div>
           {item.lead_name || item.lead_business ? (
             <div className="text-[12px] text-[#475569]">
               {[item.lead_name, item.lead_business].filter(Boolean).join(' · ')}
@@ -181,7 +184,7 @@ export default function SuppressionView({ onNotify }) {
       key: 'details',
       header: 'Details',
       render: (item) => (
-        <span className="block max-w-[300px] truncate text-[13px] text-[#475569]" title={item.details || ''}>
+        <span className="block max-w-[180px] lg:max-w-[280px] truncate text-[13px] text-[#475569]" title={item.details || ''}>
           {item.details || '—'}
         </span>
       ),
@@ -316,9 +319,11 @@ export default function SuppressionView({ onNotify }) {
       {loading && list.length === 0 ? (
         showSkeleton ? <SuppressionSkeleton rows={5} /> : <div className="min-h-[280px]" aria-busy="true" />
       ) : (
+        <div className="of-content-reveal">
         <DataTable
           rows={filtered}
           columns={columns}
+          newRowIds={newSuppressionIds}
           searchValue={search}
           onSearchChange={setSearch}
           searchPlaceholder="Search email, name, or note…"
@@ -327,7 +332,7 @@ export default function SuppressionView({ onNotify }) {
             return (
               <div className="space-y-2.5">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="font-semibold text-[14px] text-[#0f172a] break-all">{item.email}</div>
+                  <div className="font-semibold text-[14px] text-[#0f172a] [overflow-wrap:anywhere]">{item.email}</div>
                   <Badge tone={meta.tone}>{meta.label}</Badge>
                 </div>
                 {item.details ? <p className="text-[13px] text-[#475569]">{item.details}</p> : null}
@@ -357,6 +362,7 @@ export default function SuppressionView({ onNotify }) {
             />
           }
         />
+        </div>
       )}
     </div>
   );

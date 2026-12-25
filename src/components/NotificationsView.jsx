@@ -16,6 +16,7 @@ import {
 import { requestJson } from '@/lib/api/client';
 import { queryKeys } from '@/lib/query-keys';
 import { useUrlParam } from '@/lib/url-state';
+import { useNewRowIds } from '@/lib/motion';
 import { useWorkspaceStore } from '@/lib/store/workspace-store';
 import { ALERT_TYPES } from '@/lib/monitoring/alert-types';
 import PageHeader from '@/components/ui/PageHeader';
@@ -61,6 +62,7 @@ export default function NotificationsView({ onNavigate }) {
 
   const showSkeleton = useDelayedLoading(alertsQuery.isLoading, 150);
   const allAlerts = useMemo(() => alertsQuery.data?.alerts || [], [alertsQuery.data]);
+  const newAlertIds = useNewRowIds(allAlerts, (a) => a.id, alertsQuery.isLoading);
 
   const filtered = useMemo(() => {
     return allAlerts.filter((a) => {
@@ -78,7 +80,7 @@ export default function NotificationsView({ onNavigate }) {
         body: JSON.stringify(payload),
       }),
     onSuccess: (_data, vars) => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
+      queryClient.invalidateQueries({ queryKey: [...queryKeys.all, 'alerts'] });
       if (vars.action === 'mark_all_read') notify('ok', 'All notifications marked as read.');
       else if (vars.action === 'resolve') notify('ok', 'Alert marked as resolved.');
     },
@@ -93,7 +95,7 @@ export default function NotificationsView({ onNavigate }) {
         body: JSON.stringify({ action: 'create_test_alert' }),
       }),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
+      queryClient.invalidateQueries({ queryKey: [...queryKeys.all, 'alerts'] });
       notify('ok', 'Test in-app alert created.');
     },
     onError: (err) => notify('err', err),
@@ -163,8 +165,8 @@ export default function NotificationsView({ onNavigate }) {
         />
       </div>
 
-      {showSkeleton ? (
-        <NotificationsSkeleton />
+      {alertsQuery.isLoading ? (
+        showSkeleton ? <NotificationsSkeleton /> : <div className="min-h-[240px]" aria-busy="true" />
       ) : filtered.length === 0 ? (
         <EmptyState
           icon={Bell}
@@ -172,16 +174,17 @@ export default function NotificationsView({ onNavigate }) {
           description="System health checks run automatically in the background and report any issues here."
         />
       ) : (
-        <div className="of-surface-card divide-y divide-[#f1f5f9] overflow-hidden">
+        <div className="of-content-reveal of-surface-card divide-y divide-[#f1f5f9] overflow-hidden">
           {filtered.map((alert) => {
             const meta = severityBadge(alert.severity);
             const Icon = meta.icon;
+            const isNew = newAlertIds.has(alert.id);
             return (
               <div
                 key={alert.id}
-                className={`p-4 sm:p-5 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between ${
+                className={`p-4 sm:p-5 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between transition-colors duration-[var(--of-dur-fast)] ${
                   !alert.read && alert.status === 'open' ? 'bg-[#eff4ff]/35' : 'bg-white'
-                }`}
+                } ${isNew ? 'of-row-enter' : ''}`}
               >
                 <div className="flex items-start gap-3 min-w-0">
                   <span className="mt-0.5 shrink-0">

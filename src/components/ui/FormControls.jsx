@@ -54,8 +54,22 @@ export function Field({
 }) {
   const autoId = useId();
   const id = htmlFor || autoId;
-  const helpId = help ? `${id}-help` : undefined;
+  const helpId = !error && help ? `${id}-help` : undefined;
   const errorId = error ? `${id}-error` : undefined;
+  const describedBy = [errorId, helpId].filter(Boolean).join(' ') || undefined;
+
+  const enhancedChild = React.isValidElement(children)
+    ? React.cloneElement(children, {
+        ...(describedBy
+          ? {
+              'aria-describedby': [children.props?.['aria-describedby'], describedBy]
+                .filter(Boolean)
+                .join(' '),
+            }
+          : {}),
+        ...(error && children.props?.['aria-invalid'] === undefined ? { 'aria-invalid': 'true' } : {}),
+      })
+    : children;
 
   return (
     <div className={`min-w-0 space-y-1.5 ${className}`}>
@@ -65,7 +79,7 @@ export function Field({
           {required ? <span className="ml-0.5 text-[#be123c]" aria-hidden="true">*</span> : null}
         </label>
       ) : null}
-      {children}
+      {enhancedChild}
       {error ? (
         <p id={errorId} role="alert" className="text-[13px] font-medium text-[#be123c]">
           {error}

@@ -7,6 +7,7 @@ import RequestError from './RequestError';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
 import Badge from '@/components/ui/Badge';
+import Tabs from '@/components/ui/Tabs';
 import EmptyState from '@/components/ui/EmptyState';
 import { AnalyticsSkeleton, useDelayedLoading } from '@/components/ui/Skeleton';
 
@@ -189,24 +190,16 @@ export default function CampaignAnalyticsModal({ isOpen, campaignId, onClose }) 
       title={campaign?.name || 'Campaign analytics'}
       headerRight={campaign ? <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge> : null}
       headerContent={
-        <div className="inline-flex rounded-[8px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5">
-          {[
+        <Tabs
+          items={[
             { value: 'all', label: 'All time' },
             { value: '7d', label: '7 days' },
             { value: '30d', label: '30 days' },
-          ].map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => setRange(opt.value)}
-              className={`rounded-[6px] px-3 py-1 text-[12px] font-semibold transition-colors ${
-                range === opt.value ? 'bg-white text-[#0f172a] shadow-2xs' : 'text-[#475569] hover:text-[#0f172a]'
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
+          ]}
+          value={range}
+          onChange={setRange}
+          ariaLabel="Analytics date range"
+        />
       }
       size="lg"
       footer={
@@ -227,7 +220,7 @@ export default function CampaignAnalyticsModal({ isOpen, campaignId, onClose }) 
             description="Launch this campaign to start tracking sends, replies, bounces, and per-step performance."
           />
         ) : (
-          <>
+          <div className="of-content-reveal space-y-6">
             {/* Row of 4 Stat Tiles */}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               {[
@@ -308,7 +301,7 @@ export default function CampaignAnalyticsModal({ isOpen, campaignId, onClose }) 
                 </table>
               </div>
             </div>
-          </>
+          </div>
         )}
       </div>
     </Modal>

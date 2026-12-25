@@ -3,8 +3,10 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { AlertCircle, ArrowLeft, Eye, EyeOff, Loader2 } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Eye, EyeOff } from 'lucide-react';
 import BrandMark, { BrandLogo } from '@/components/BrandMark';
+import Button from '@/components/ui/Button';
+import { Field, Input } from '@/components/ui/FormControls';
 import { errorText } from '@/lib/api/client';
 
 function resolvePostLoginPath(rawNext) {
@@ -82,11 +84,8 @@ export default function LoginPage() {
             </p>
 
             <form onSubmit={onSubmit} className="mt-6 space-y-4" aria-busy={pending} noValidate={false}>
-              <div>
-                <label htmlFor="email" className="block text-[13px] font-semibold text-[#0f172a]">
-                  Email address
-                </label>
-                <input
+              <Field label="Email address" htmlFor="email" required>
+                <Input
                   id="email"
                   name="email"
                   type="email"
@@ -98,17 +97,13 @@ export default function LoginPage() {
                   value={email}
                   onChange={(event) => setEmail(event.target.value)}
                   disabled={pending}
-                  className="of-input mt-1.5"
                   required
                 />
-              </div>
+              </Field>
 
-              <div>
-                <label htmlFor="password" className="block text-[13px] font-semibold text-[#0f172a]">
-                  Password
-                </label>
-                <div className="relative mt-1.5">
-                  <input
+              <Field label="Password" htmlFor="password" required>
+                <div className="relative">
+                  <Input
                     id="password"
                     name="password"
                     type={showPassword ? 'text' : 'password'}
@@ -117,7 +112,7 @@ export default function LoginPage() {
                     value={password}
                     onChange={(event) => setPassword(event.target.value)}
                     disabled={pending}
-                    className="of-input !pr-11"
+                    className="!pr-11"
                     required
                   />
                   <button
@@ -135,7 +130,7 @@ export default function LoginPage() {
                     )}
                   </button>
                 </div>
-              </div>
+              </Field>
 
               {error ? (
                 <div
@@ -148,20 +143,14 @@ export default function LoginPage() {
                 </div>
               ) : null}
 
-              <button
+              <Button
                 type="submit"
-                disabled={pending}
-                className="of-btn-primary w-full mt-2"
+                variant="primary"
+                loading={pending}
+                className="w-full mt-2"
               >
-                {pending ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    Logging in…
-                  </>
-                ) : (
-                  'Log in'
-                )}
-              </button>
+                {pending ? 'Logging in…' : 'Log in'}
+              </Button>
             </form>
           </div>
 

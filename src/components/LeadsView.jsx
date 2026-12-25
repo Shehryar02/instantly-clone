@@ -15,6 +15,7 @@ import {
 import { useConfirm } from '@/components/ConfirmationProvider';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
 import { useUrlParam } from '@/lib/url-state';
+import { useNewRowIds } from '@/lib/motion';
 import { VERIFICATION_OPTIONS, leadsToCsv } from '@/lib/spreadsheet';
 import { dataChanged } from '@/components/useResource';
 import RequestError from '@/components/RequestError';
@@ -46,6 +47,7 @@ export default function LeadsView({ onNotify }) {
   const [campaigns, setCampaigns] = useState([]);
   const [loading, setLoading] = useState(true);
   const showSkeleton = useDelayedLoading(loading && leads.length === 0, 150);
+  const newLeadIds = useNewRowIds(leads, (l) => l.id, loading);
   const [error, setError] = useState('');
 
   const [search, setSearch] = useState('');
@@ -265,7 +267,7 @@ export default function LeadsView({ onNotify }) {
     const count = selectedIds.size;
     const approved = await confirm({
       title: `Delete ${count} selected lead${count === 1 ? '' : 's'}?`,
-      description: 'These contacts will be permanently removed from your workspace.',
+      description: 'Leads with send history or in launched campaigns will be kept to preserve analytics. Add contacts to Suppression to stop emailing them.',
       confirmLabel: `Delete ${count} lead${count === 1 ? '' : 's'}`,
       danger: true,
     });
@@ -276,15 +278,30 @@ export default function LeadsView({ onNotify }) {
       await runWithToast(
         `Deleting ${count} lead${count === 1 ? '' : 's'}…`,
         async () => {
-          for (const id of Array.from(selectedIds)) {
-            const res = await fetch(`/api/leads?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(errorText(data, 'Could not delete selected leads.'));
-          }
-          setSelectedIds(new Set());
+          const res = await fetch('/api/leads', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids: Array.from(selectedIds) }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(errorText(data, 'Could not delete selected leads.'));
+          const deletedSet = new Set(data.deleted_ids || []);
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of deletedSet) next.delete(id);
+            return next;
+          });
           dataChanged();
+          return data;
         },
-        `Deleted ${count} lead${count === 1 ? '' : 's'}.`
+        (data) => {
+          const del = Number(data?.deleted_count ?? count);
+          const blk = Number(data?.blocked_count ?? 0);
+          if (blk > 0) {
+            return `Deleted ${del} lead${del === 1 ? '' : 's'}; ${blk} blocked (have send history or belong to a launched campaign — add to Suppression to stop emailing).`;
+          }
+          return `Deleted ${del} lead${del === 1 ? '' : 's'}.`;
+        }
       );
     } finally {
       setBulkDeleting(false);
@@ -361,10 +378,11 @@ export default function LeadsView({ onNotify }) {
     {
       key: 'lead',
       header: 'Lead',
+      className: 'min-w-[180px]',
       render: (lead) => (
         <div className="min-w-0">
           <div className="font-semibold text-[#0f172a]">{lead.name || '—'}</div>
-          <div className="text-[12px] text-[#475569] break-all">{lead.email}</div>
+          <div className="text-[12px] text-[#475569] [overflow-wrap:anywhere]">{lead.email}</div>
         </div>
       ),
     },
@@ -541,9 +559,11 @@ export default function LeadsView({ onNotify }) {
       {loading && leads.length === 0 ? (
         showSkeleton ? <LeadsSkeleton rows={6} /> : <div className="min-h-[280px]" aria-busy="true" />
       ) : (
+        <div className="of-content-reveal">
         <DataTable
           rows={filtered}
           columns={columns}
+          newRowIds={newLeadIds}
           searchValue={search}
           onSearchChange={setSearch}
           searchPlaceholder="Search name, email, company, or list…"
@@ -559,7 +579,7 @@ export default function LeadsView({ onNotify }) {
                   />
                   <div className="min-w-0">
                     <div className="text-[14px] font-semibold text-[#0f172a]">{lead.name || 'Unnamed'}</div>
-                    <div className="text-[13px] text-[#475569] break-all">{lead.email}</div>
+                    <div className="text-[13px] text-[#475569] [overflow-wrap:anywhere]">{lead.email}</div>
                   </div>
                 </label>
                 <Badge tone={verificationTone(lead.verification)}>
@@ -596,6 +616,7 @@ export default function LeadsView({ onNotify }) {
             />
           }
         />
+        </div>
       )}
 
       <ImportFileModal

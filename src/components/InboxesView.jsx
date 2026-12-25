@@ -19,6 +19,7 @@ import {
 import { useConfirm } from '@/components/ConfirmationProvider';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
 import { queryKeys } from '@/lib/query-keys';
+import { useNewRowIds } from '@/lib/motion';
 import useResource, { dataChanged, useAction } from '@/components/useResource';
 import RequestError from '@/components/RequestError';
 import PageHeader from '@/components/ui/PageHeader';
@@ -64,6 +65,7 @@ export default function InboxesView({ onNotify }) {
     refetchInterval: 30_000,
   });
   const showSkeleton = useDelayedLoading(loading && inboxes.length === 0, 150);
+  const newInboxIds = useNewRowIds(inboxes, (i) => i.id, loading);
   const { pending, run } = useAction(onNotify);
 
   const [showModal, setShowModal] = useState(false);
@@ -407,20 +409,21 @@ export default function InboxesView({ onNotify }) {
           }
         />
       ) : (
-        <div className="of-stagger grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="of-content-reveal grid grid-cols-1 gap-4 lg:grid-cols-2">
           {inboxes.map((inbox) => {
             const cap = Number(inbox.effective_daily_cap || inbox.daily_cap || 30);
             const sent = Number(inbox.sent_today || 0);
             const pct = Math.min(100, cap > 0 ? Math.round((sent / cap) * 100) : 0);
             const isActive = inbox.status === 'active';
+            const isNew = newInboxIds.has(inbox.id);
             return (
               <article
                 key={inbox.id}
-                className="of-surface-card p-5 flex flex-col justify-between gap-4"
+                className={`of-surface-card p-5 flex flex-col justify-between gap-4 ${isNew ? 'of-row-enter' : ''}`}
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <h2 className="text-[16px] font-semibold text-[#0f172a] break-all">{inbox.email}</h2>
+                    <h2 className="text-[15px] sm:text-[16px] font-semibold text-[#0f172a] [overflow-wrap:anywhere]">{inbox.email}</h2>
                     <p className="mt-0.5 text-[13px] text-[#475569]">
                       {inbox.display_name ? `${inbox.display_name} · ` : ''}
                       {inbox.provider === 'gmail_oauth' ? 'Gmail OAuth2' : 'SMTP / IMAP'} · {inbox.timezone || 'UTC'}
@@ -452,7 +455,7 @@ export default function InboxesView({ onNotify }) {
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full bg-[#e2e8f0]">
                     <div
-                      className={`h-full rounded-full transition-transform duration-300 ease-out origin-left ${isActive ? 'bg-[#155eef]' : 'bg-[#64748b]'}`}
+                      className={`h-full rounded-full transition-transform duration-[var(--of-dur-feedback)] ease-[var(--of-ease-out)] origin-left ${isActive ? 'bg-[#155eef]' : 'bg-[#64748b]'}`}
                       style={{ transform: `scaleX(${pct / 100})` }}
                     />
                   </div>
@@ -548,12 +551,12 @@ export default function InboxesView({ onNotify }) {
                 Test connection
               </Button>
               {testResult.status === 'pass' ? (
-                <span className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#047857]">
+                <span className="of-feedback-in inline-flex items-center gap-1 text-[12px] font-semibold text-[#047857]">
                   <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                   Passed
                 </span>
               ) : testResult.status === 'fail' ? (
-                <span className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#be123c] max-w-[200px] truncate" title={testResult.message}>
+                <span className="of-feedback-in inline-flex items-center gap-1 text-[12px] font-semibold text-[#be123c] max-w-[200px] truncate" title={testResult.message}>
                   <XCircle className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                   Failed
                 </span>

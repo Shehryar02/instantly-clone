@@ -42,12 +42,12 @@ export const launchSchema = z.object({
   skip_problem_leads: z.boolean().optional(),
 }).passthrough();
 
-export const inboxCreateSchema = z.object({
+const inboxBaseSchema = z.object({
   email: z.string().trim().email(),
   display_name: z.string().optional(),
   provider: z.enum(['smtp_imap', 'gmail_oauth']).optional(),
   credentials: z.object({}).passthrough().optional(),
-  status: z.string().optional(),
+  status: z.enum(['active', 'paused']).optional(),
   daily_cap: z.coerce.number().optional(),
   hourly_cap: z.coerce.number().int().min(1).optional(),
   timezone: z.string().optional(),
@@ -57,7 +57,43 @@ export const inboxCreateSchema = z.object({
   warmup_increment_per_day: z.coerce.number().optional(),
 });
 
-export const inboxPatchSchema = inboxCreateSchema.partial().extend({
+export const inboxCreateSchema = inboxBaseSchema.superRefine((data, ctx) => {
+  const provider = data.provider || 'smtp_imap';
+  const creds = data.credentials && typeof data.credentials === 'object' ? data.credentials : {};
+  if (provider === 'gmail_oauth') {
+    if (!String(creds.refresh_token || '').trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['credentials', 'refresh_token'],
+        message: 'Gmail OAuth refresh token is required',
+      });
+    }
+    return;
+  }
+  if (!String(creds.smtp_host || '').trim()) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['credentials', 'smtp_host'],
+      message: 'SMTP host is required',
+    });
+  }
+  if (!String(creds.smtp_pass || '')) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['credentials', 'smtp_pass'],
+      message: 'SMTP password is required',
+    });
+  }
+  if (!String(creds.imap_host || '').trim()) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['credentials', 'imap_host'],
+      message: 'IMAP host is required',
+    });
+  }
+});
+
+export const inboxPatchSchema = inboxBaseSchema.partial().extend({
   id: z.string().min(1),
   pause_reason: z.string().optional(),
   email: z.string().trim().email().optional(),

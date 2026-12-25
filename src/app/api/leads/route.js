@@ -1,10 +1,17 @@
 import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { apiFailure, busyResponse, readJson } from '@/lib/api/http';
+import { z } from 'zod';
+import { apiError, apiFailure, busyResponse, readJson } from '@/lib/api/http';
 import { leadSyncSchema } from '@/lib/api/schemas';
 import { withWorkerLock } from '@/lib/campaigns/worker-state';
 import { deriveOutreachStatus } from '@/lib/leads/status';
+import { deleteLeadsSafely } from '@/lib/leads/delete';
 import { getSharedRepository } from '@/lib/db/repository';
+
+const leadDeleteSchema = z.object({
+  id: z.string().min(1).optional(),
+  ids: z.array(z.string().min(1)).optional(),
+});
 
 export async function GET() {
   try {
@@ -68,5 +75,42 @@ export async function POST(req) {
     return result;
   } catch (error) {
     return apiFailure(error, 'Failed to save leads to PostgreSQL');
+  }
+}
+
+async function DELETEUnlocked(req) {
+  const urlId = new URL(req.url).searchParams.get('id');
+  const body = leadDeleteSchema.parse(await readJson(req));
+  const ids = body.ids?.length ? body.ids : urlId ? [urlId] : body.id ? [body.id] : [];
+  if (ids.length === 0) {
+    return apiError('validation', 'At least one lead id is required', 400);
+  }
+
+  const outcome = await deleteLeadsSafely(getSharedRepository(), ids);
+  if (outcome.deleted_count === 0 && outcome.blocked_count > 0) {
+    const firstReason = outcome.blocked[0]?.reason || 'Selected leads are active in a running or paused campaign.';
+    return NextResponse.json(
+      {
+        ok: false,
+        error: { code: 'conflict', message: firstReason },
+        ...outcome,
+      },
+      { status: 409 }
+    );
+  }
+  if (outcome.deleted_count === 0 && outcome.not_found_count > 0) {
+    return apiError('not_found', 'Lead not found', 404);
+  }
+
+  return NextResponse.json({ ok: true, ...outcome });
+}
+
+export async function DELETE(req) {
+  try {
+    const result = await withWorkerLock(getSharedRepository(), () => DELETEUnlocked(req));
+    if (result?.busy) return busyResponse();
+    return result;
+  } catch (error) {
+    return apiFailure(error, 'Failed to delete leads');
   }
 }

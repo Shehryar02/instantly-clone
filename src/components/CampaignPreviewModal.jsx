@@ -1,10 +1,12 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Eye, Send, XCircle } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { CheckCircle2, Send, XCircle } from 'lucide-react';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
+import { classifyTestSendFailure, generateUuid } from '@/lib/idempotency';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
+import Tabs from '@/components/ui/Tabs';
 import { Field, Input, Select } from '@/components/ui/FormControls';
 import RequestError from '@/components/RequestError';
 import { TableSkeleton } from '@/components/ui/Skeleton';
@@ -52,6 +54,11 @@ export default function CampaignPreviewModal({ isOpen, campaign, onClose }) {
   const [testError, setTestError] = useState('');
   const [testOutcome, setTestOutcome] = useState(null);
   const [sending, setSending] = useState(false);
+  const pendingTestRequestIdRef = useRef(null);
+
+  useEffect(() => {
+    pendingTestRequestIdRef.current = null;
+  }, [isOpen, campaign?.id, stepNumber, selectedInboxId]);
 
   useEffect(() => {
     if (!isOpen || !campaign?.id) return;
@@ -118,6 +125,8 @@ export default function CampaignPreviewModal({ isOpen, campaign, onClose }) {
     setTestError('');
     setTestOutcome(null);
     setSending(true);
+    const requestId = pendingTestRequestIdRef.current || generateUuid();
+    pendingTestRequestIdRef.current = requestId;
     try {
       await runWithToast(
         'Sending test email…',
@@ -126,21 +135,27 @@ export default function CampaignPreviewModal({ isOpen, campaign, onClose }) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              to: cleaned,
+              to_email: cleaned,
+              request_id: requestId,
               step_number: stepNumber,
               inbox_id: selectedInboxId || undefined,
+              lead_id: selectedLeadId || undefined,
             }),
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
-            const msg = errorText(data, 'Could not send test email.');
-            setTestOutcome({ ok: false, message: msg });
-            throw new Error(msg);
+            const { message, shouldResetRequestId } = classifyTestSendFailure(res.status, data);
+            if (shouldResetRequestId) pendingTestRequestIdRef.current = null;
+            setTestOutcome({ ok: false, message });
+            throw new Error(message);
           }
+          pendingTestRequestIdRef.current = null;
           setTestOutcome({ ok: true, message: `Sent [TEST] email to ${cleaned}.` });
         },
         `Sent [TEST] email to ${cleaned}.`
       );
+    } catch {
+      // toast and inline testOutcome already updated
     } finally {
       setSending(false);
     }
@@ -154,30 +169,15 @@ export default function CampaignPreviewModal({ isOpen, campaign, onClose }) {
       }}
       title={campaign?.name ? `Preview & test: ${campaign.name}` : 'Preview & test send'}
       headerContent={
-        <div role="tablist" aria-label="Preview and test send" className="inline-flex rounded-[8px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5">
-          {[
-            { id: 'preview', label: 'Preview', icon: Eye },
-            { id: 'test', label: 'Test send', icon: Send },
-          ].map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                role="tab"
-                type="button"
-                aria-selected={active}
-                onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex items-center gap-1.5 rounded-[6px] px-3.5 py-1.5 text-[13px] font-semibold transition-colors ${
-                  active ? 'bg-white text-[#0f172a] shadow-2xs' : 'text-[#475569] hover:text-[#0f172a]'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
+        <Tabs
+          items={[
+            { value: 'preview', label: 'Preview' },
+            { value: 'test', label: 'Test send' },
+          ]}
+          value={activeTab}
+          onChange={setActiveTab}
+          ariaLabel="Preview and test send"
+        />
       }
       size="md"
       footer={
@@ -239,7 +239,7 @@ export default function CampaignPreviewModal({ isOpen, campaign, onClose }) {
             <TableSkeleton rows={3} />
           ) : preview ? (
             /* Mock Inbox Message */
-            <div className="overflow-hidden rounded-[12px] border border-[#e2e8f0] bg-white">
+            <div className="of-content-reveal overflow-hidden rounded-[12px] border border-[#e2e8f0] bg-white">
               <div className="border-b border-[#e2e8f0] bg-[#f8fafc] px-4 py-3 text-[12px] text-[#475569] space-y-1">
                 <div>
                   <span className="font-semibold text-[#0f172a]">From:</span>{' '}
@@ -276,7 +276,9 @@ export default function CampaignPreviewModal({ isOpen, campaign, onClose }) {
               error={Boolean(testError)}
               onChange={(e) => {
                 setTestEmail(e.target.value);
+                pendingTestRequestIdRef.current = null;
                 if (testError) setTestError('');
+                if (testOutcome) setTestOutcome(null);
               }}
             />
           </Field>
@@ -317,7 +319,7 @@ export default function CampaignPreviewModal({ isOpen, campaign, onClose }) {
           {testOutcome ? (
             <div
               role="status"
-              className={`flex items-start gap-2 rounded-[10px] border px-3.5 py-3 text-[13px] ${
+              className={`of-feedback-in flex items-start gap-2 rounded-[10px] border px-3.5 py-3 text-[13px] ${
                 testOutcome.ok
                   ? 'border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46]'
                   : 'border-[#fecdd3] bg-[#fff1f2] text-[#9f1239]'

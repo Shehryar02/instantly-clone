@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { requestJson } from '@/lib/api/client';
 import { queryKeys } from '@/lib/query-keys';
+import { useNewRowIds } from '@/lib/motion';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import Badge from '@/components/ui/Badge';
@@ -77,6 +78,7 @@ export default function OverviewView({ onNavigate, onCreateCampaign }) {
   const leadsCount = overviewQuery.data?.leadsCount || 0;
   const allEvents = useMemo(() => overviewQuery.data?.allEvents || [], [overviewQuery.data]);
   const events = useMemo(() => allEvents.slice(0, 8), [allEvents]);
+  const newEventIds = useNewRowIds(allEvents, (ev) => ev.id, isFirstLoad);
   const error = overviewQuery.error ? (overviewQuery.error.message || 'Unable to load workspace overview.') : '';
 
   const metrics = useMemo(() => {
@@ -142,12 +144,12 @@ export default function OverviewView({ onNavigate, onCreateCampaign }) {
     return { sent: bucket('sent'), replied: bucket('replied'), bounced: bucket('bounced') };
   }, [allEvents]);
 
-  if (showSkeleton) {
-    return <OverviewSkeleton />;
+  if (isFirstLoad) {
+    return showSkeleton ? <OverviewSkeleton /> : <div className="min-h-[360px]" aria-busy="true" />;
   }
 
   return (
-    <div className="space-y-6 min-w-0">
+    <div className="of-content-reveal space-y-6 min-w-0">
       <PageHeader
         title="Overview"
         description="Live summary of your sending activity, mailbox health, and setup progress."
@@ -274,7 +276,7 @@ export default function OverviewView({ onNavigate, onCreateCampaign }) {
             ) : (
               <ul className="divide-y divide-[#f1f5f9]">
                 {inboxes.slice(0, 5).map((inbox) => {
-                  const cap = Number(inbox.daily_cap || 30);
+                  const cap = Number(inbox.effective_daily_cap ?? inbox.daily_cap ?? 30);
                   const sent = Number(inbox.sent_today || 0);
                   const pct = Math.min(100, cap > 0 ? Math.round((sent / cap) * 100) : 0);
                   const isActive = inbox.status === 'active';
@@ -299,7 +301,7 @@ export default function OverviewView({ onNavigate, onCreateCampaign }) {
                       </div>
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#e2e8f0]">
                         <div
-                          className={`h-full rounded-full transition-transform duration-300 ease-out origin-left ${isActive ? 'bg-[#155eef]' : 'bg-[#64748b]'}`}
+                          className={`h-full rounded-full transition-transform duration-[var(--of-dur-feedback)] ease-[var(--of-ease-out)] origin-left ${isActive ? 'bg-[#155eef]' : 'bg-[#64748b]'}`}
                           style={{ transform: `scaleX(${pct / 100})` }}
                         />
                       </div>
@@ -335,8 +337,12 @@ export default function OverviewView({ onNavigate, onCreateCampaign }) {
             <ul className="divide-y divide-[#f1f5f9]">
               {events.map((ev) => {
                 const badge = eventLabel(ev.event_type);
+                const isNew = newEventIds.has(ev.id);
                 return (
-                  <li key={ev.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-[13px]">
+                  <li
+                    key={ev.id}
+                    className={`flex flex-wrap items-center justify-between gap-3 py-3 text-[13px] ${isNew ? 'of-row-enter' : ''}`}
+                  >
                     <div className="flex items-center gap-3 min-w-0">
                       <Badge tone={badge.tone}>{badge.label}</Badge>
                       <div className="min-w-0">

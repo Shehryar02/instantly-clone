@@ -1,28 +1,30 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
+  CheckCircle2,
   Clock,
-  Eye,
-  Pencil,
   Play,
   Plus,
   Save,
   Send,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import { useConfirm } from '@/components/ConfirmationProvider';
 import { errorText, fetchWithTimeout as fetch } from '@/lib/api/client';
+import { classifyTestSendFailure, generateUuid } from '@/lib/idempotency';
 import { useWorkspaceStore } from '@/lib/store/workspace-store';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
 import Badge from '@/components/ui/Badge';
+import Tabs from '@/components/ui/Tabs';
 import { Field, Input, Select, Textarea } from '@/components/ui/FormControls';
-import { runWithToast } from '@/components/ui/Toast';
+import { notify, runWithToast } from '@/components/ui/Toast';
 import RequestError from '@/components/RequestError';
 import { WizardSkeleton, useDelayedLoading } from '@/components/ui/Skeleton';
 
@@ -113,11 +115,24 @@ export default function CampaignWizardModal({
   isOpen,
   onClose,
   editingCampaignId = null,
+  outboundSendingEnabled = true,
   onCompleted,
 }) {
   const confirm = useConfirm();
   const [step, setStep] = useState(1);
+  const [stepDir, setStepDir] = useState('forward');
   const [loading, setLoading] = useState(false);
+
+  const navigateToStep = (nextStep) => {
+    setStep((prev) => {
+      const target = typeof nextStep === 'function' ? nextStep(prev) : nextStep;
+      const clamped = Math.max(1, Math.min(5, target));
+      if (clamped !== prev) {
+        setStepDir(clamped > prev ? 'forward' : 'backward');
+      }
+      return clamped;
+    });
+  };
   const showSkeleton = useDelayedLoading(loading, 150);
   const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -134,10 +149,17 @@ export default function CampaignWizardModal({
 
   const [selectedLists, setSelectedLists] = useState([]);
   const [verifiedOnly, setVerifiedOnly] = useState(true);
+  const [targetingDirty, setTargetingDirty] = useState(false);
   const [previewSummary, setPreviewSummary] = useState(null);
 
   const [testEmail, setTestEmail] = useState('');
   const [sendingTest, setSendingTest] = useState(false);
+  const [testOutcome, setTestOutcome] = useState(null);
+  const [savedCampaignId, setSavedCampaignId] = useState(editingCampaignId || null);
+  const pendingTestRequestIdRef = useRef(null);
+  const submitBusyRef = useRef(false);
+
+  const effectiveCampaignId = editingCampaignId || savedCampaignId;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -147,10 +169,16 @@ export default function CampaignWizardModal({
       setLoading(true);
       setLoadError('');
       setStep(1);
+      setStepDir('forward');
       setErrors({});
       setDirty(false);
+      setTargetingDirty(false);
       setActiveStepIdx(0);
       setSeqTab('edit');
+      setTestOutcome(null);
+      pendingTestRequestIdRef.current = null;
+      submitBusyRef.current = false;
+      setSavedCampaignId(editingCampaignId || null);
       try {
         const requests = [fetch('/api/inboxes'), fetch('/api/leads')];
         if (editingCampaignId) requests.push(fetch(`/api/campaigns/${editingCampaignId}`));
@@ -168,23 +196,40 @@ export default function CampaignWizardModal({
         setLeads(loadedLeads);
 
         if (editingCampaignId && responses[2]?.ok && payloads[2]?.campaign) {
+          const loadedCampaign = payloads[2].campaign;
           setDraft({
             campaign: {
               ...defaultDraft(loadedInboxes).campaign,
-              ...payloads[2].campaign,
-              inbox_ids_json: payloads[2].campaign.inbox_ids_json || [],
-              sending_days_json: payloads[2].campaign.sending_days_json || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+              ...loadedCampaign,
+              inbox_ids_json: loadedCampaign.inbox_ids_json || [],
+              sending_days_json: loadedCampaign.sending_days_json || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
             },
             steps: payloads[2].steps?.length ? payloads[2].steps : defaultDraft(loadedInboxes).steps,
           });
+          // Restore saved lead targeting when editing an existing draft
+          const savedFilter = loadedCampaign.lead_filter_json && typeof loadedCampaign.lead_filter_json === 'object'
+            ? loadedCampaign.lead_filter_json
+            : {};
+          setSelectedLists(Array.isArray(savedFilter.list_names) ? savedFilter.list_names : []);
+          if (Array.isArray(savedFilter.verification_allowed) && savedFilter.verification_allowed.length > 0) {
+            const lower = savedFilter.verification_allowed.map((v) => String(v).toLowerCase());
+            setVerifiedOnly(lower.length === 1 && lower[0] === 'valid');
+          } else {
+            setVerifiedOnly(true);
+          }
         } else {
           const saved = useWorkspaceStore.getState().loadWizardDraft();
           if (saved?.draft?.campaign && Array.isArray(saved?.draft?.steps) && saved.draft.steps.length > 0) {
             setDraft(saved.draft);
             setStep(Number(saved.step) >= 1 && Number(saved.step) <= 5 ? Number(saved.step) : 1);
+            if (saved.savedCampaignId) setSavedCampaignId(saved.savedCampaignId);
+            if (Array.isArray(saved.selectedLists)) setSelectedLists(saved.selectedLists);
+            if (typeof saved.verifiedOnly === 'boolean') setVerifiedOnly(saved.verifiedOnly);
             setDirty(true);
           } else {
             setDraft(defaultDraft(loadedInboxes));
+            setSelectedLists([]);
+            setVerifiedOnly(true);
           }
         }
       } catch (err) {
@@ -201,9 +246,15 @@ export default function CampaignWizardModal({
   }, [isOpen, editingCampaignId]);
 
   useEffect(() => {
-    if (!isOpen || editingCampaignId || loading || !dirty) return;
-    useWorkspaceStore.getState().saveWizardDraft({ draft, step });
-  }, [isOpen, editingCampaignId, loading, dirty, draft, step]);
+    if (!isOpen || editingCampaignId || loading || (!dirty && !savedCampaignId)) return;
+    useWorkspaceStore.getState().saveWizardDraft({
+      draft,
+      step,
+      savedCampaignId,
+      selectedLists,
+      verifiedOnly,
+    });
+  }, [isOpen, editingCampaignId, loading, dirty, draft, step, savedCampaignId, selectedLists, verifiedOnly]);
 
   const availableLists = useMemo(() => {
     const set = new Set();
@@ -264,27 +315,87 @@ export default function CampaignWizardModal({
     });
   };
 
-  const validateCurrentStep = (targetStep) => {
+  const focusFieldById = (fieldId) => {
+    if (!fieldId || typeof document === 'undefined') return;
+    setTimeout(() => {
+      const el = document.getElementById(fieldId);
+      if (el && typeof el.focus === 'function') {
+        el.focus();
+      }
+    }, 30);
+  };
+
+  const checkStepErrors = (targetStep, { requirePhysicalAddress = false } = {}) => {
     const errs = {};
+    let firstFieldId = '';
     if (targetStep === 1) {
-      if (!draft.campaign.name.trim()) errs.name = 'Give this campaign a name.';
-      if (!draft.campaign.inbox_ids_json.length) errs.inboxes = 'Select at least one sender mailbox.';
+      if (!draft.campaign.name.trim()) {
+        errs.name = 'Give this campaign a name.';
+        firstFieldId = firstFieldId || 'camp-name';
+      }
+      if (!draft.campaign.inbox_ids_json.length) {
+        errs.inboxes = 'Select at least one sender mailbox.';
+        firstFieldId = firstFieldId || 'camp-inboxes-list';
+      }
+      if (requirePhysicalAddress && !draft.campaign.physical_address?.trim()) {
+        errs.physical_address = 'Physical mailing address is required before launching.';
+        firstFieldId = firstFieldId || 'camp-address';
+      }
     }
     if (targetStep === 2) {
-      if (!draft.steps[0]?.subject?.trim()) errs.subject = 'Step 1 requires a subject line.';
-      if (draft.steps.some((s) => !s.body?.trim())) errs.body = 'Every step needs an email body.';
+      if (!draft.steps[0]?.subject?.trim()) {
+        errs.subject = 'Step 1 requires a subject line.';
+        firstFieldId = firstFieldId || 'step-subject';
+      }
+      if (draft.steps.some((s) => !s.body?.trim())) {
+        errs.body = 'Every step needs an email body.';
+        firstFieldId = firstFieldId || 'step-body';
+      }
     }
     if (targetStep === 4) {
-      if (!draft.campaign.sending_days_json.length) errs.days = 'Pick at least one sending day.';
-      if (Number(draft.campaign.daily_limit) < 1) errs.daily_limit = 'Daily limit must be at least 1.';
+      if (!draft.campaign.sending_days_json.length) {
+        errs.days = 'Pick at least one sending day.';
+        firstFieldId = firstFieldId || 'sched-day-Mon';
+      }
+      if (Number(draft.campaign.daily_limit) < 1) {
+        errs.daily_limit = 'Daily limit must be at least 1.';
+        firstFieldId = firstFieldId || 'sched-limit';
+      }
     }
-    setErrors(errs);
-    return Object.keys(errs).length === 0;
+    return { errs, firstFieldId };
   };
+
+  const validateSteps = (stepList, { requirePhysicalAddress = false, announce = true } = {}) => {
+    for (const target of stepList) {
+      const { errs, firstFieldId } = checkStepErrors(target, { requirePhysicalAddress });
+      const messages = Object.values(errs);
+      if (messages.length > 0) {
+        setErrors(errs);
+        if (target !== step) navigateToStep(target);
+        if (target === 2) {
+          setSeqTab('edit');
+          if (errs.subject) setActiveStepIdx(0);
+          else if (errs.body) {
+            const badIdx = draft.steps.findIndex((s) => !s.body?.trim());
+            if (badIdx >= 0) setActiveStepIdx(badIdx);
+          }
+        }
+        focusFieldById(firstFieldId);
+        if (announce && target !== step) {
+          notify('err', messages[0]);
+        }
+        return false;
+      }
+    }
+    setErrors({});
+    return true;
+  };
+
+  const validateCurrentStep = (targetStep) => validateSteps([targetStep], { announce: false });
 
   const goNext = () => {
     if (!validateCurrentStep(step)) return;
-    setStep((s) => Math.min(5, s + 1));
+    navigateToStep((s) => s + 1);
   };
 
   const buildTargetingPayload = () => {
@@ -294,8 +405,8 @@ export default function CampaignWizardModal({
     if (selectedLists.length > 0) {
       payload.list_names = selectedLists;
     }
-    if (editingCampaignId) {
-      payload.campaign_id = editingCampaignId;
+    if (effectiveCampaignId) {
+      payload.campaign_id = effectiveCampaignId;
     }
     return payload;
   };
@@ -321,39 +432,62 @@ export default function CampaignWizardModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, step, selectedLists, verifiedOnly]);
 
-  const persistCampaign = async () => {
-    const url = editingCampaignId ? `/api/campaigns/${editingCampaignId}` : '/api/campaigns';
-    const method = editingCampaignId ? 'PATCH' : 'POST';
+  const persistCampaign = async ({ enrollLeads = true } = {}) => {
+    const url = effectiveCampaignId ? `/api/campaigns/${effectiveCampaignId}` : '/api/campaigns';
+    const method = effectiveCampaignId ? 'PATCH' : 'POST';
+    const payload = {
+      ...draft.campaign,
+      inbox_ids: draft.campaign.inbox_ids_json,
+      sending_days: draft.campaign.sending_days_json,
+      steps: draft.steps.map((s) => ({
+        ...s,
+        variants: s.variants_json || s.variants || [],
+      })),
+    };
+    if (!editingCampaignId || targetingDirty) {
+      payload.lead_filter = buildTargetingPayload();
+    }
+
     const res = await fetch(url, {
       method,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...draft.campaign,
-        inbox_ids: draft.campaign.inbox_ids_json,
-        sending_days: draft.campaign.sending_days_json,
-        lead_filter: buildTargetingPayload(),
-        steps: draft.steps.map((s) => ({
-          ...s,
-          variants: s.variants_json || s.variants || [],
-        })),
-      }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(errorText(data, 'Could not save campaign.'));
-    const campId = data.campaign?.id || editingCampaignId;
+    const campId = data.campaign?.id || effectiveCampaignId;
 
-    if (campId && (selectedLists.length > 0 || leads.length > 0)) {
-      await fetch(`/api/campaigns/${campId}/leads`, {
+    if (campId && !editingCampaignId) {
+      setSavedCampaignId(campId);
+      useWorkspaceStore.getState().saveWizardDraft({
+        draft,
+        step,
+        savedCampaignId: campId,
+        selectedLists,
+        verifiedOnly,
+      });
+    }
+
+    // Only enroll leads for a new campaign or when the user explicitly edited Step 3 targeting
+    const shouldEnroll = enrollLeads && campId && (!editingCampaignId || targetingDirty) && (selectedLists.length > 0 || leads.length > 0);
+    if (shouldEnroll) {
+      const enrollRes = await fetch(`/api/campaigns/${campId}/leads`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildTargetingPayload()),
       });
+      const enrollData = await enrollRes.json().catch(() => ({}));
+      if (!enrollRes.ok) {
+        throw new Error(errorText(enrollData, 'Campaign draft was saved, but lead enrollment failed. Please retry.'));
+      }
     }
     return campId;
   };
 
   const handleSaveDraft = async () => {
-    if (!validateCurrentStep(1) || !validateCurrentStep(2)) return;
+    if (submitBusyRef.current) return;
+    if (!validateSteps([1, 2, 4])) return;
+    submitBusyRef.current = true;
     setSaving(true);
     try {
       await runWithToast(
@@ -366,20 +500,27 @@ export default function CampaignWizardModal({
         },
         'Campaign saved.'
       );
+    } catch {
+      // toast already shown by runWithToast
     } finally {
+      submitBusyRef.current = false;
       setSaving(false);
     }
   };
 
   const handleLaunch = async () => {
-    if (!validateCurrentStep(1) || !validateCurrentStep(2) || !validateCurrentStep(4)) return;
+    if (submitBusyRef.current) return;
+    if (!validateSteps([1, 2, 4], { requirePhysicalAddress: true })) return;
     const approved = await confirm({
       title: 'Launch campaign?',
-      description: `Enrolled leads in "${draft.campaign.name}" will begin receiving emails during your configured sending window.`,
+      description: outboundSendingEnabled
+        ? `Enrolled leads in "${draft.campaign.name}" will begin receiving emails during your configured sending window.`
+        : `Safe mode is active (outbound sending is disabled on the server). "${draft.campaign.name}" will be marked running, but no emails will be sent until outbound sending is enabled.`,
       confirmLabel: 'Launch campaign',
     });
     if (!approved) return;
 
+    submitBusyRef.current = true;
     setLaunching(true);
     try {
       await runWithToast(
@@ -397,16 +538,28 @@ export default function CampaignWizardModal({
           setDirty(false);
           onCompleted?.();
         },
-        'Campaign launched.'
+        outboundSendingEnabled
+          ? 'Campaign launched.'
+          : 'Campaign set to running (safe mode: outbound sending is disabled on the server).'
       );
+    } catch {
+      // toast already shown by runWithToast; savedCampaignId is preserved for retry
     } finally {
+      submitBusyRef.current = false;
       setLaunching(false);
     }
   };
 
   const handleSendTest = async () => {
-    if (!testEmail.trim() || !testEmail.includes('@')) return;
+    const cleaned = testEmail.trim();
+    if (!cleaned || !cleaned.includes('@')) {
+      setTestOutcome({ ok: false, message: 'Enter a valid recipient email address.' });
+      return;
+    }
     setSendingTest(true);
+    setTestOutcome(null);
+    const requestId = pendingTestRequestIdRef.current || generateUuid();
+    pendingTestRequestIdRef.current = requestId;
     try {
       await runWithToast(
         'Sending test email…',
@@ -415,13 +568,31 @@ export default function CampaignWizardModal({
           const res = await fetch(`/api/campaigns/${campId}/test-send`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ to: testEmail.trim(), step_number: 1 }),
+            body: JSON.stringify({
+              to_email: cleaned,
+              request_id: requestId,
+              step_number: 1,
+              inbox_id: draft.campaign.inbox_ids_json?.[0] || undefined,
+              subject: draft.steps[0]?.subject,
+              body: draft.steps[0]?.body,
+              physical_address: draft.campaign.physical_address,
+              include_unsubscribe_footer: Boolean(draft.campaign.include_unsubscribe_footer),
+            }),
           });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(errorText(data, 'Could not send test email.'));
+          if (!res.ok) {
+            const { message, shouldResetRequestId } = classifyTestSendFailure(res.status, data);
+            if (shouldResetRequestId) pendingTestRequestIdRef.current = null;
+            setTestOutcome({ ok: false, message });
+            throw new Error(message);
+          }
+          pendingTestRequestIdRef.current = null;
+          setTestOutcome({ ok: true, message: `Sent [TEST] email to ${cleaned}.` });
         },
-        `Sent [TEST] email to ${testEmail.trim()}.`
+        `Sent [TEST] email to ${cleaned}.`
       );
+    } catch {
+      // toast and inline testOutcome already updated
     } finally {
       setSendingTest(false);
     }
@@ -442,16 +613,46 @@ export default function CampaignWizardModal({
   const reviewWarnings = useMemo(() => {
     const warnings = [];
     if (!draft.campaign.physical_address?.trim()) {
-      warnings.push('No physical mailing address is set for the compliance footer.');
+      warnings.push({
+        text: 'No physical mailing address is set for the compliance footer.',
+        actionLabel: 'Fix in Details',
+        step: 1,
+        fieldId: 'camp-address',
+      });
     }
     if (!draft.campaign.include_unsubscribe_footer) {
-      warnings.push('Visible one-click unsubscribe footer is turned off.');
+      warnings.push({
+        text: 'Visible one-click unsubscribe footer is turned off.',
+        actionLabel: 'Review Details',
+        step: 1,
+        fieldId: 'camp-unsub',
+      });
     }
-    if (eligibleCount === 0 && !editingCampaignId) {
-      warnings.push('0 eligible leads match your current filter. Import or verify leads before launching.');
+    if (totalCampaignLeads === 0 && !editingCampaignId) {
+      warnings.push({
+        text: '0 eligible leads match your current filter. Import or adjust lead filters before launching.',
+        actionLabel: 'Review Leads',
+        step: 3,
+      });
     }
     return warnings;
-  }, [draft.campaign.physical_address, draft.campaign.include_unsubscribe_footer, eligibleCount, editingCampaignId]);
+  }, [draft.campaign.physical_address, draft.campaign.include_unsubscribe_footer, totalCampaignLeads, editingCampaignId]);
+
+  const skipBreakdown = useMemo(() => {
+    const s = previewSummary?.skipped;
+    if (!s || typeof s !== 'object') return [];
+    const items = [];
+    if (Number(s.unverified_or_invalid || 0) > 0) {
+      items.push(`${s.unverified_or_invalid} unverified or invalid`);
+    }
+    if (Number(s.suppressed || 0) > 0) {
+      items.push(`${s.suppressed} on suppression list`);
+    }
+    if (Number(s.active_in_other_campaign || 0) > 0) {
+      items.push(`${s.active_in_other_campaign} already in another active campaign`);
+    }
+    return items;
+  }, [previewSummary]);
 
   const stepperHeader = (
     <ol className="flex items-center gap-1 overflow-x-auto" aria-label="Campaign setup progress">
@@ -463,9 +664,15 @@ export default function CampaignWizardModal({
             <button
               type="button"
               onClick={() => {
-                if (ws.id < step || validateCurrentStep(step)) setStep(ws.id);
+                if (ws.id <= step) {
+                  navigateToStep(ws.id);
+                  return;
+                }
+                const stepsToCheck = [];
+                for (let s = step; s < ws.id; s += 1) stepsToCheck.push(s);
+                if (validateSteps(stepsToCheck)) navigateToStep(ws.id);
               }}
-              className={`inline-flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[12px] font-semibold transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[12px] font-semibold transition-colors duration-[var(--of-dur-fast)] ${
                 isCurrent
                   ? 'bg-[#eff4ff] text-[#155eef]'
                   : isDone
@@ -474,11 +681,11 @@ export default function CampaignWizardModal({
               }`}
             >
               <span
-                className={`inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold ${
+                className={`inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold transition-colors duration-[var(--of-dur-fast)] ${
                   isCurrent
                     ? 'bg-[#155eef] text-white'
                     : isDone
-                      ? 'bg-[#047857] text-white'
+                      ? 'bg-[#047857] text-white of-check-pop'
                       : 'bg-[#e2e8f0] text-[#475569]'
                 }`}
               >
@@ -509,13 +716,17 @@ export default function CampaignWizardModal({
       size="wizard"
       dirty={dirty}
       discardTitle="Discard this campaign?"
-      discardDescription="Your unsaved campaign setup will be lost."
+      discardDescription={
+        !editingCampaignId && savedCampaignId
+          ? 'Unsaved edits will be discarded, but the draft already saved by Send test will remain in Campaigns.'
+          : 'Your unsaved campaign setup will be lost.'
+      }
       footerClassName="justify-between"
       footer={
         <>
           <div>
             {step > 1 ? (
-              <Button variant="secondary" onClick={() => setStep((s) => Math.max(1, s - 1))} disabled={saving || launching}>
+              <Button variant="secondary" onClick={() => navigateToStep((s) => s - 1)} disabled={saving || launching}>
                 <ArrowLeft className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                 Back
               </Button>
@@ -546,7 +757,8 @@ export default function CampaignWizardModal({
       ) : loading ? (
         showSkeleton ? <WizardSkeleton /> : <div className="min-h-[260px]" aria-busy="true" />
       ) : (
-        <>
+        <div className="of-content-reveal">
+          <div key={step} className={stepDir === 'backward' ? 'of-step-backward' : 'of-step-forward'}>
           {/* STEP 1: DETAILS */}
           {step === 1 ? (
             <div className="space-y-5">
@@ -564,12 +776,14 @@ export default function CampaignWizardModal({
                 <Field
                   label="Physical mailing address"
                   htmlFor="camp-address"
-                  help="Shown in the email footer for compliance."
+                  error={errors.physical_address}
+                  help="Required before launch; shown in the email footer for compliance."
                 >
                   <Input
                     id="camp-address"
                     placeholder="100 Main St, Austin, TX 78701"
                     value={draft.campaign.physical_address}
+                    error={Boolean(errors.physical_address)}
                     onChange={(e) => updateCampaign({ physical_address: e.target.value })}
                   />
                 </Field>
@@ -599,7 +813,7 @@ export default function CampaignWizardModal({
                     No sender mailboxes found. Connect a mailbox in the Inboxes tab first.
                   </p>
                 ) : (
-                  <div className="divide-y divide-[#f1f5f9] rounded-[10px] border border-[#e2e8f0]">
+                  <div id="camp-inboxes-list" tabIndex={-1} className="divide-y divide-[#f1f5f9] rounded-[10px] border border-[#e2e8f0]">
                     {inboxes.map((inbox) => {
                       const checked = draft.campaign.inbox_ids_json.includes(inbox.id);
                       return (
@@ -686,28 +900,15 @@ export default function CampaignWizardModal({
               {/* Right Column: Editor + Variable Chips + Live Preview Tab */}
               <div className="space-y-4 min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="inline-flex rounded-[8px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setSeqTab('edit')}
-                      className={`inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[12px] font-semibold ${
-                        seqTab === 'edit' ? 'bg-white text-[#0f172a] shadow-2xs' : 'text-[#475569]'
-                      }`}
-                    >
-                      <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      Write
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSeqTab('preview')}
-                      className={`inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[12px] font-semibold ${
-                        seqTab === 'preview' ? 'bg-white text-[#0f172a] shadow-2xs' : 'text-[#475569]'
-                      }`}
-                    >
-                      <Eye className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      Live preview
-                    </button>
-                  </div>
+                  <Tabs
+                    items={[
+                      { value: 'edit', label: 'Write' },
+                      { value: 'preview', label: 'Live preview' },
+                    ]}
+                    value={seqTab}
+                    onChange={setSeqTab}
+                    ariaLabel="Email editor mode"
+                  />
 
                   {activeStepIdx > 0 ? (
                     <Button size="sm" variant="danger-outline" onClick={() => removeStep(activeStepIdx)}>
@@ -822,7 +1023,11 @@ export default function CampaignWizardModal({
                 <input
                   type="checkbox"
                   checked={verifiedOnly}
-                  onChange={(e) => setVerifiedOnly(e.target.checked)}
+                  onChange={(e) => {
+                    setVerifiedOnly(e.target.checked);
+                    setTargetingDirty(true);
+                    setDirty(true);
+                  }}
                   className="h-4 w-4 rounded border-[#cbd5e1]"
                 />
                 Only enroll leads marked as Valid
@@ -844,11 +1049,13 @@ export default function CampaignWizardModal({
                         <button
                           key={list}
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
                             setSelectedLists((prev) =>
                               checked ? prev.filter((x) => x !== list) : [...prev, list]
-                            )
-                          }
+                            );
+                            setTargetingDirty(true);
+                            setDirty(true);
+                          }}
                           className={`min-h-[36px] rounded-[8px] border px-3 text-[13px] font-medium ${
                             checked
                               ? 'border-[#155eef] bg-[#eff4ff] text-[#155eef]'
@@ -864,27 +1071,34 @@ export default function CampaignWizardModal({
               </Field>
 
               {previewSummary ? (
-                <div className="flex flex-wrap items-center gap-6 border-t border-[#e2e8f0] pt-4 text-[13px]">
-                  {alreadyEnrolledCount > 0 ? (
+                <div className="space-y-2.5 border-t border-[#e2e8f0] pt-4 text-[13px]">
+                  <div className="flex flex-wrap items-center gap-6">
+                    {alreadyEnrolledCount > 0 ? (
+                      <div>
+                        <div className="text-[#475569]">Already enrolled</div>
+                        <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#155eef]">
+                          {alreadyEnrolledCount}
+                        </div>
+                      </div>
+                    ) : null}
                     <div>
-                      <div className="text-[#475569]">Already enrolled</div>
-                      <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#155eef]">
-                        {alreadyEnrolledCount}
+                      <div className="text-[#475569]">{alreadyEnrolledCount > 0 ? 'New to enroll' : 'Eligible to enroll'}</div>
+                      <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#047857]">
+                        {eligibleCount ?? 0}
                       </div>
                     </div>
+                    <div>
+                      <div className="text-[#475569]">Will be skipped</div>
+                      <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#b45309]">
+                        {skippedCount ?? 0}
+                      </div>
+                    </div>
+                  </div>
+                  {skipBreakdown.length > 0 ? (
+                    <p className="text-[12px] text-[#64748b]">
+                      Skipped reasons: {skipBreakdown.join(' · ')}.
+                    </p>
                   ) : null}
-                  <div>
-                    <div className="text-[#475569]">{alreadyEnrolledCount > 0 ? 'New to enroll' : 'Eligible to enroll'}</div>
-                    <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#047857]">
-                      {eligibleCount ?? 0}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[#475569]">Will be skipped</div>
-                    <div className="font-[family-name:var(--font-heading)] text-[22px] font-bold tabular-nums text-[#b45309]">
-                      {skippedCount ?? 0}
-                    </div>
-                  </div>
                 </div>
               ) : null}
             </div>
@@ -900,6 +1114,7 @@ export default function CampaignWizardModal({
                     return (
                       <button
                         key={day}
+                        id={`sched-day-${day}`}
                         type="button"
                         onClick={() => {
                           const next = active
@@ -1003,15 +1218,33 @@ export default function CampaignWizardModal({
           {/* STEP 5: REVIEW */}
           {step === 5 ? (
             <div className="space-y-5">
+              {!outboundSendingEnabled ? (
+                <div role="status" className="rounded-[10px] border border-[#fde68a] bg-[#fffbeb] p-3.5 text-[13px] text-[#92400e]">
+                  <strong>Safe mode is active:</strong> Outbound sending is disabled on the server. Launching will mark this campaign as running, but no emails will be sent until outbound sending is enabled.
+                </div>
+              ) : null}
+
               {reviewWarnings.length > 0 ? (
-                <div className="rounded-[10px] border border-[#fde68a] bg-[#fffbeb] p-3.5 space-y-1.5 text-[13px] text-[#92400e]">
+                <div className="rounded-[10px] border border-[#fde68a] bg-[#fffbeb] p-3.5 space-y-2 text-[13px] text-[#92400e]">
                   <div className="flex items-center gap-1.5 font-semibold">
                     <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                     Before launching
                   </div>
-                  <ul className="list-disc pl-5 space-y-0.5">
+                  <ul className="space-y-1.5">
                     {reviewWarnings.map((w) => (
-                      <li key={w}>{w}</li>
+                      <li key={w.text} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>• {w.text}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigateToStep(w.step);
+                            if (w.fieldId) focusFieldById(w.fieldId);
+                          }}
+                          className="shrink-0 font-semibold text-[#155eef] hover:underline"
+                        >
+                          {w.actionLabel} →
+                        </button>
+                      </li>
                     ))}
                   </ul>
                 </div>
@@ -1062,7 +1295,11 @@ export default function CampaignWizardModal({
                     type="email"
                     placeholder="you@yourdomain.com"
                     value={testEmail}
-                    onChange={(e) => setTestEmail(e.target.value)}
+                    onChange={(e) => {
+                      setTestEmail(e.target.value);
+                      pendingTestRequestIdRef.current = null;
+                      if (testOutcome) setTestOutcome(null);
+                    }}
                   />
                   <Button
                     variant="secondary"
@@ -1074,10 +1311,28 @@ export default function CampaignWizardModal({
                     Send test
                   </Button>
                 </div>
+                {testOutcome ? (
+                  <div
+                    role="status"
+                    className={`of-feedback-in flex items-start gap-2 rounded-[10px] border px-3.5 py-2.5 text-[13px] ${
+                      testOutcome.ok
+                        ? 'border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46]'
+                        : 'border-[#fecdd3] bg-[#fff1f2] text-[#9f1239]'
+                    }`}
+                  >
+                    {testOutcome.ok ? (
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    ) : (
+                      <XCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    )}
+                    <span>{testOutcome.message}</span>
+                  </div>
+                ) : null}
               </div>
             </div>
           ) : null}
-        </>
+          </div>
+        </div>
       )}
     </Modal>
   );

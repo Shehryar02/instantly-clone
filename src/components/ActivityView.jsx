@@ -5,6 +5,7 @@ import { Activity, RefreshCw } from 'lucide-react';
 import useResource from '@/components/useResource';
 import { queryKeys } from '@/lib/query-keys';
 import { useUrlParam } from '@/lib/url-state';
+import { useNewRowIds } from '@/lib/motion';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import Badge from '@/components/ui/Badge';
@@ -28,6 +29,7 @@ export default function ActivityView() {
     queryKey: queryKeys.activity(),
   });
   const showSkeleton = useDelayedLoading(loading && events.length === 0, 150);
+  const newEventIds = useNewRowIds(events, (ev) => ev.id, loading);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useUrlParam('event', 'ALL', {
     allowedValues: ['ALL', 'sent', 'replied', 'bounced', 'unsubscribed', 'failed'],
@@ -138,9 +140,11 @@ export default function ActivityView() {
       {loading && events.length === 0 ? (
         showSkeleton ? <ActivitySkeleton rows={6} /> : <div className="min-h-[280px]" aria-busy="true" />
       ) : (
+        <div className="of-content-reveal">
         <DataTable
           rows={filtered}
           columns={columns}
+          newRowIds={newEventIds}
           searchValue={search}
           onSearchChange={setSearch}
           searchPlaceholder="Search email, campaign, or note…"
@@ -181,6 +185,7 @@ export default function ActivityView() {
             />
           }
         />
+        </div>
       )}
     </div>
   );

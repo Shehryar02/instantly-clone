@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Bell, CheckCheck, Info, ShieldAlert } from 'lucide-react';
+import { MOTION_DURATIONS, prefersReducedMotion } from '@/lib/motion';
 import Badge from '@/components/ui/Badge';
 import Button from '@/components/ui/Button';
 
@@ -20,17 +21,88 @@ export default function NotificationBell({
   markingAll = false,
 }) {
   const [open, setOpen] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const [badgePop, setBadgePop] = useState(false);
   const containerRef = useRef(null);
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+  const closeTimerRef = useRef(null);
+  const prevUnreadRef = useRef(unreadCount);
+
+  const closeMenu = useCallback(({ restoreFocus = false } = {}) => {
+    setOpen(false);
+    if (restoreFocus) triggerRef.current?.focus();
+    if (prefersReducedMotion()) {
+      setClosing(false);
+      return;
+    }
+    setClosing(true);
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      setClosing(false);
+    }, MOTION_DURATIONS.fast);
+  }, []);
+
+  const toggleMenu = () => {
+    if (open) {
+      closeMenu();
+    } else {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      setClosing(false);
+      setOpen(true);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const prev = prevUnreadRef.current;
+    prevUnreadRef.current = unreadCount;
+    if (unreadCount > prev && !prefersReducedMotion()) {
+      Promise.resolve().then(() => setBadgePop(true));
+      const t = setTimeout(() => setBadgePop(false), MOTION_DURATIONS.fast + 40);
+      return () => clearTimeout(t);
+    }
+  }, [unreadCount]);
 
   useEffect(() => {
     if (!open) return;
     const onDocClick = (e) => {
       if (containerRef.current && !containerRef.current.contains(e.target)) {
-        setOpen(false);
+        closeMenu();
       }
     };
     const onKey = (e) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMenu({ restoreFocus: true });
+        return;
+      }
+      if (!menuRef.current) return;
+      const items = Array.from(menuRef.current.querySelectorAll('[role="menuitem"]:not([disabled])'));
+      if (items.length === 0) return;
+      const currentIdx = items.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        items[(currentIdx + 1) % items.length]?.focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(currentIdx - 1 + items.length) % items.length]?.focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        items[0]?.focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        items[items.length - 1]?.focus();
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
@@ -38,35 +110,42 @@ export default function NotificationBell({
       document.removeEventListener('mousedown', onDocClick);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open]);
+  }, [open, closeMenu]);
 
   const openAlerts = alerts.filter((a) => a.status === 'open').slice(0, 6);
+  const showPanel = open || closing;
 
   return (
     <div ref={containerRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggleMenu}
         aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : 'Notifications'}
         aria-expanded={open}
         aria-haspopup="menu"
-        className="relative inline-flex h-10 w-10 items-center justify-center rounded-[8px] border border-[#e2e8f0] bg-white text-[#334155] hover:bg-[#f8fafc] hover:text-[#0f172a] transition-colors focus-visible:outline-2 focus-visible:outline-[#155eef]"
+        className="relative inline-flex h-10 w-10 items-center justify-center rounded-[8px] border border-[#e2e8f0] bg-white text-[#334155] hover:bg-[#f8fafc] hover:text-[#0f172a] transition-[background-color,border-color,color,transform] duration-[var(--of-dur-fast)] ease-[var(--of-ease-out)] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-[#155eef]"
       >
         <Bell className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden="true" />
         {unreadCount > 0 ? (
           <span
             data-testid="unread-badge"
-            className="absolute -right-1 -top-1 inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#be123c] px-1 text-[11px] font-bold text-white tabular-nums"
+            className={`absolute -right-1 -top-1 inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#be123c] px-1 text-[11px] font-bold text-white tabular-nums ${badgePop ? 'of-badge-pop' : ''}`}
           >
             {unreadCount > 99 ? '99+' : unreadCount}
           </span>
         ) : null}
       </button>
 
-      {open ? (
+      {showPanel ? (
         <div
-          role="menu"
-          className="absolute right-0 mt-2 z-40 w-[min(360px,calc(100vw-24px))] rounded-[12px] border border-[#e2e8f0] bg-white shadow-[0_16px_48px_rgba(15,23,42,0.16)] overflow-hidden"
+          ref={menuRef}
+          role={open ? 'menu' : undefined}
+          aria-hidden={!open || undefined}
+          aria-label={open ? 'Notifications menu' : undefined}
+          className={`absolute right-0 mt-2 z-40 w-[min(360px,calc(100vw-24px))] rounded-[12px] border border-[#e2e8f0] bg-white shadow-[0_16px_48px_rgba(15,23,42,0.16)] overflow-hidden ${
+            open ? 'of-dropdown-in' : 'of-dropdown-out pointer-events-none'
+          }`}
         >
           <div className="flex items-center justify-between border-b border-[#e2e8f0] px-4 py-3">
             <div className="flex items-center gap-2">
@@ -76,6 +155,7 @@ export default function NotificationBell({
             {unreadCount > 0 ? (
               <button
                 type="button"
+                role="menuitem"
                 disabled={markingAll}
                 onClick={() => onMarkAllRead?.()}
                 className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#155eef] hover:text-[#1048bc] disabled:opacity-50"
@@ -96,8 +176,9 @@ export default function NotificationBell({
                 <li key={alert.id}>
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => {
-                      setOpen(false);
+                      closeMenu();
                       onSelectAlert?.(alert);
                     }}
                     className={`w-full text-left px-4 py-3 flex items-start gap-3 hover:bg-[#f8fafc] transition-colors ${
@@ -127,8 +208,9 @@ export default function NotificationBell({
             <Button
               size="sm"
               variant="ghost"
+              role="menuitem"
               onClick={() => {
-                setOpen(false);
+                closeMenu();
                 onOpenNotifications?.();
               }}
             >

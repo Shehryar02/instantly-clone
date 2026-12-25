@@ -3,7 +3,7 @@ import { apiFailure, readJson } from '@/lib/api/http';
 import { campaignWriteSchema } from '@/lib/api/schemas';
 import { getSharedRepository } from '@/lib/db/repository';
 import { createCampaign } from '@/lib/campaigns/service';
-import { computeCampaignAnalytics } from '@/lib/campaigns/analytics';
+import { computeCampaignAnalytics, getStepCountsByCampaign } from '@/lib/campaigns/analytics';
 
 export async function GET(req) {
   try {
@@ -11,15 +11,14 @@ export async function GET(req) {
     const from = url.searchParams.get('from') || '';
     const to = url.searchParams.get('to') || '';
     const repo = getSharedRepository();
-    const { campaigns, campaign_leads, send_log, inboxes } = await repo.loadTables([
-      'campaigns',
-      'campaign_leads',
-      'send_log',
-      'inboxes',
+    const [{ campaigns, campaign_leads, send_log, inboxes }, stepCountByCampaign] = await Promise.all([
+      repo.loadTables(['campaigns', 'campaign_leads', 'send_log', 'inboxes']),
+      getStepCountsByCampaign(repo),
     ]);
 
     const enriched = campaigns.map((c) => ({
       ...c,
+      step_count: stepCountByCampaign.get(c.id) || 0,
       analytics: computeCampaignAnalytics(c.id, {
         campaignLeads: campaign_leads,
         sendLogs: send_log,

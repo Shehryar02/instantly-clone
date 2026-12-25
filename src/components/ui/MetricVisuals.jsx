@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { MOTION_DURATIONS, prefersReducedMotion } from '@/lib/motion';
 
 export function CountUp({ value }) {
   const target = Number(value || 0);
@@ -8,17 +9,13 @@ export function CountUp({ value }) {
   const animatedOnce = useRef(false);
 
   useEffect(() => {
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-    if (prefersReduced || animatedOnce.current || target === 0) {
+    if (prefersReducedMotion() || animatedOnce.current || target === 0) {
       Promise.resolve().then(() => setDisplay(target));
       return;
     }
 
     animatedOnce.current = true;
-    const duration = 360;
+    const duration = MOTION_DURATIONS.feedback;
     const start = performance.now();
     let rafId = 0;
 

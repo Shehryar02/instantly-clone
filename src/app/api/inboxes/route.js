@@ -1,4 +1,5 @@
 import { withWorkerLock } from '@/lib/campaigns/worker-state';
+import { getEffectiveInboxCap } from '@/lib/campaigns/scheduler';
 import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { apiError, apiFailure, busyResponse, readJson } from '@/lib/api/http';
@@ -9,8 +10,10 @@ export async function GET() {
   try {
     const repo = getSharedRepository();
     const inboxes = await repo.getAll('inboxes');
+    const now = new Date();
     const sanitized = inboxes.map(({ credentials_json, ...rest }) => ({
       ...rest,
+      effective_daily_cap: getEffectiveInboxCap(rest, null, now),
       has_credentials: Boolean(credentials_json && Object.keys(credentials_json).length > 0),
     }));
     return NextResponse.json({ inboxes: sanitized });

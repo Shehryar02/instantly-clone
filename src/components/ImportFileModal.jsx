@@ -47,7 +47,17 @@ export default function ImportFileModal({
 }) {
   const fileInputRef = useRef(null);
   const [stage, setStage] = useState(1);
+  const [stageDir, setStageDir] = useState('forward');
   const [isDragging, setIsDragging] = useState(false);
+
+  const navigateToStage = (nextStage) => {
+    setStage((prev) => {
+      const target = typeof nextStage === 'function' ? nextStage(prev) : nextStage;
+      const clamped = Math.max(1, Math.min(3, target));
+      if (clamped !== prev) setStageDir(clamped > prev ? 'forward' : 'backward');
+      return clamped;
+    });
+  };
   const [isParsing, setIsParsing] = useState(false);
   const [parseError, setParseError] = useState('');
   const [parsedWorkbook, setParsedWorkbook] = useState(null);
@@ -86,6 +96,7 @@ export default function ImportFileModal({
       setParsedWorkbook(result);
       setSelectedSheet(firstNonEmpty);
       setMapping(detectColumnMapping(headers));
+      setStageDir('forward');
       setStage(2);
     } catch (err) {
       setParseError(err instanceof Error ? err.message : 'Could not read spreadsheet file.');
@@ -160,6 +171,7 @@ export default function ImportFileModal({
     setSelectedSheet('');
     setParseError('');
     setStage(1);
+    setStageDir('forward');
     onClose();
   };
 
@@ -190,16 +202,16 @@ export default function ImportFileModal({
               type="button"
               disabled={s.id > 1 && !parsedWorkbook}
               onClick={() => {
-                if (s.id === 1 || parsedWorkbook) setStage(s.id);
+                if (s.id === 1 || parsedWorkbook) navigateToStage(s.id);
               }}
-              className={`inline-flex items-center gap-1.5 transition-colors disabled:opacity-45 ${
+              className={`inline-flex items-center gap-1.5 transition-colors duration-[var(--of-dur-fast)] disabled:opacity-45 ${
                 active ? 'text-[#155eef] font-semibold' : done ? 'text-[#047857]' : 'text-[#64748b]'
               }`}
             >
               <span
-                className={`inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold ${
+                className={`inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold transition-colors duration-[var(--of-dur-fast)] ${
                   done
-                    ? 'bg-[#047857] text-white'
+                    ? 'bg-[#047857] text-white of-check-pop'
                     : active
                       ? 'bg-[#155eef] text-white'
                       : 'bg-[#e2e8f0] text-[#475569]'
@@ -214,8 +226,8 @@ export default function ImportFileModal({
       </div>
       <div className="h-1 w-full overflow-hidden rounded-full bg-[#e2e8f0]">
         <div
-          className="h-full rounded-full bg-[#155eef] transition-all duration-200 ease-out"
-          style={{ width: `${(stage / 3) * 100}%` }}
+          className="h-full w-full origin-left rounded-full bg-[#155eef] transition-transform duration-[var(--of-dur-base)] ease-[var(--of-ease-out)]"
+          style={{ transform: `scaleX(${stage / 3})` }}
         />
       </div>
     </div>
@@ -238,7 +250,7 @@ export default function ImportFileModal({
         <>
           <div>
             {stage > 1 ? (
-              <Button variant="secondary" onClick={() => setStage((s) => Math.max(1, s - 1))}>
+              <Button variant="secondary" onClick={() => navigateToStage((s) => s - 1)}>
                 <ArrowLeft className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                 Back
               </Button>
@@ -253,7 +265,7 @@ export default function ImportFileModal({
               <Button
                 variant="primary"
                 disabled={!mapping.email}
-                onClick={() => setStage(3)}
+                onClick={() => navigateToStage(3)}
               >
                 Review import
                 <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
@@ -280,6 +292,7 @@ export default function ImportFileModal({
         ) : null}
 
         {/* STAGE 1: UPLOAD */}
+        <div key={stage} className={stageDir === 'backward' ? 'of-step-backward' : 'of-step-forward'}>
         {stage === 1 ? (
           <div
             onDragOver={(e) => {
@@ -482,6 +495,7 @@ export default function ImportFileModal({
             ) : null}
           </div>
         ) : null}
+        </div>
       </div>
     </Modal>
   );

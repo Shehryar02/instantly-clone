@@ -147,7 +147,8 @@ export default function OutreachWorkspacePage() {
         seenAlertIdsRef.current.add(alert.id);
         const rank = SEVERITY_RANK[alert.severity] || 1;
         if (rank >= minRank && !disabled.has(alert.type)) {
-          notify(alert.severity === 'critical' ? 'err' : 'info', alert.title);
+          const toastType = alert.severity === 'critical' ? 'err' : alert.severity === 'warning' ? 'warn' : 'info';
+          notify(toastType, alert.title);
         }
       }
     }
@@ -171,7 +172,7 @@ export default function OutreachWorkspacePage() {
   const refreshAllStatus = () => {
     queryClient.invalidateQueries({ queryKey: queryKeys.health() });
     queryClient.invalidateQueries({ queryKey: queryKeys.workerStatus() });
-    queryClient.invalidateQueries({ queryKey: ['alerts'] });
+    queryClient.invalidateQueries({ queryKey: [...queryKeys.all, 'alerts'] });
   };
 
   const handleMarkAlertRead = async (id) => {
@@ -181,7 +182,7 @@ export default function OutreachWorkspacePage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'mark_read', id }),
       });
-      queryClient.invalidateQueries({ queryKey: ['alerts'] });
+      queryClient.invalidateQueries({ queryKey: [...queryKeys.all, 'alerts'] });
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Unable to mark alert as read.');
     }
@@ -194,7 +195,7 @@ export default function OutreachWorkspacePage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'mark_all_read' }),
       });
-      queryClient.invalidateQueries({ queryKey: ['alerts'] });
+      queryClient.invalidateQueries({ queryKey: [...queryKeys.all, 'alerts'] });
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Unable to mark alerts as read.');
     }
@@ -353,7 +354,7 @@ export default function OutreachWorkspacePage() {
             <Tooltip.Content
               side="right"
               sideOffset={8}
-              className="z-50 rounded-[6px] bg-[#0f172a] px-2.5 py-1.5 text-[12px] font-medium text-white shadow-md"
+              className="of-popover-in z-50 rounded-[6px] bg-[#0f172a] px-2.5 py-1.5 text-[12px] font-medium text-white shadow-md"
             >
               Logout
             </Tooltip.Content>
@@ -391,6 +392,11 @@ export default function OutreachWorkspacePage() {
             <BrandLogo height={26} priority />
           </div>
           <div className="flex items-center gap-2">
+            {workerStatus.outboundSendingEnabled === false ? (
+              <span className="rounded-full border border-[#fde68a] bg-[#fffbeb] px-2 py-0.5 text-[11px] font-semibold text-[#92400e] whitespace-nowrap">
+                Safe mode
+              </span>
+            ) : null}
             <NotificationBell
               alerts={allAlerts}
               unreadCount={unreadCount}
@@ -474,7 +480,7 @@ export default function OutreachWorkspacePage() {
                       <Tooltip.Content
                         side="right"
                         sideOffset={8}
-                        className="z-50 rounded-[6px] bg-[#0f172a] px-2.5 py-1.5 text-[12px] font-medium text-white shadow-md"
+                        className="of-popover-in z-50 rounded-[6px] bg-[#0f172a] px-2.5 py-1.5 text-[12px] font-medium text-white shadow-md"
                       >
                         {item.label}
                       </Tooltip.Content>
@@ -579,6 +585,7 @@ export default function OutreachWorkspacePage() {
                   <CampaignsView
                     onNotify={notify}
                     workerStale={!workerStatus.loading && workerStatus.stale}
+                    outboundSendingEnabled={workerStatus.outboundSendingEnabled !== false}
                     openCreateSignal={openCreateCampaignSignal}
                   />
                 ) : null}

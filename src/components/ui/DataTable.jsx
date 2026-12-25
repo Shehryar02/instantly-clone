@@ -8,6 +8,7 @@ export default function DataTable({
   rows = [],
   columns = [],
   rowKey = (row) => row.id,
+  newRowIds = null,
   searchValue,
   onSearchChange,
   searchPlaceholder = 'Search…',
@@ -39,6 +40,7 @@ export default function DataTable({
               />
               <input
                 type="search"
+                aria-label={searchPlaceholder}
                 value={searchValue}
                 onChange={(e) => {
                   setPage(1);
@@ -61,11 +63,15 @@ export default function DataTable({
         <>
           {/* Mobile Stacked Cards (<768px) */}
           <div className="divide-y divide-[#e2e8f0] md:hidden">
-            {pageRows.map((row) => (
-              <div key={rowKey(row)} className="p-4">
-                {renderMobileCard ? renderMobileCard(row) : null}
-              </div>
-            ))}
+            {pageRows.map((row) => {
+              const id = rowKey(row);
+              const isNew = Boolean(newRowIds?.has(id));
+              return (
+                <div key={id} className={`p-4 ${isNew ? 'of-row-enter' : ''}`}>
+                  {renderMobileCard ? renderMobileCard(row) : null}
+                </div>
+              );
+            })}
           </div>
 
           {/* Desktop Table (>=768px) */}
@@ -84,18 +90,25 @@ export default function DataTable({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#f1f5f9]">
-                {pageRows.map((row) => (
-                  <tr key={rowKey(row)} className="hover:bg-[#f8fafc] transition-colors">
-                    {columns.map((col) => (
-                      <td
-                        key={col.key}
-                        className={`px-4 py-3.5 align-middle ${col.align === 'right' ? 'text-right tabular-nums' : ''} ${col.className || ''}`}
-                      >
-                        {col.render(row)}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
+                {pageRows.map((row) => {
+                  const id = rowKey(row);
+                  const isNew = Boolean(newRowIds?.has(id));
+                  return (
+                    <tr
+                      key={id}
+                      className={`hover:bg-[#f8fafc] transition-colors duration-[var(--of-dur-fast)] ${isNew ? 'of-row-enter' : ''}`}
+                    >
+                      {columns.map((col) => (
+                        <td
+                          key={col.key}
+                          className={`px-4 py-3.5 align-middle ${col.align === 'right' ? 'text-right tabular-nums' : ''} ${col.className || ''}`}
+                        >
+                          {col.render(row)}
+                        </td>
+                      ))}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

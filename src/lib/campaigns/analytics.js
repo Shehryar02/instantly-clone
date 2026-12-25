@@ -96,3 +96,25 @@ export function computeCampaignAnalytics(campaignId, { campaignLeads = [], sendL
     per_inbox_sent: Object.values(perInboxSent),
   };
 }
+
+/**
+ * Computes step counts per campaign in a single grouped Prisma query (with InMemoryRepository fallback).
+ */
+export async function getStepCountsByCampaign(repo) {
+  const counts = new Map();
+  if (typeof repo?.prisma?.campaignStep?.groupBy === 'function') {
+    const grouped = await repo.prisma.campaignStep.groupBy({
+      by: ['campaign_id'],
+      _count: { _all: true },
+    });
+    for (const row of grouped) {
+      counts.set(row.campaign_id, Number(row._count?._all || 0));
+    }
+    return counts;
+  }
+  const steps = await repo.getAll('campaign_steps');
+  for (const step of steps) {
+    counts.set(step.campaign_id, (counts.get(step.campaign_id) || 0) + 1);
+  }
+  return counts;
+}
