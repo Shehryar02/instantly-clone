@@ -89,5 +89,20 @@ test('globals.css defines shared CSS motion tokens, Phase 2 keyframes, and reduc
   const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
   assert.equal(allDeps['framer-motion'], undefined);
   assert.equal(allDeps['motion'], undefined);
-  assert.equal(allDeps['gsap'], undefined);
+
+  // Dashboard motion remains pure CSS (GSAP is scoped strictly to landing page components)
+  const dashboardFiles = [
+    'src/app/dashboard/page.jsx',
+    'src/components/OverviewView.jsx',
+    'src/components/CampaignsView.jsx',
+    'src/components/LeadsView.jsx',
+    'src/components/InboxesView.jsx',
+    'src/components/SuppressionView.jsx',
+    'src/components/ActivityView.jsx',
+    'src/components/NotificationsView.jsx',
+  ];
+  for (const rel of dashboardFiles) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.equal(src.includes('gsap'), false, `Dashboard file ${rel} must not import gsap`);
+  }
 });

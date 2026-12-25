@@ -63,7 +63,6 @@ export async function POST(req, { params }) {
       campaign: effectiveCampaign,
       isFollowUp: stepNumber > 1,
       step1Subject,
-      baseUrl: new URL(req.url).origin,
     });
 
     return NextResponse.json({

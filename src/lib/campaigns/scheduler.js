@@ -5,6 +5,7 @@ import { getSharedRepository } from '../db/repository.js';
 import { renderEmailTemplate } from '../template/renderer.js';
 import { findThreadReply, sendWithRetry } from '../email/transport.js';
 import { outboundSendingEnabled } from './sending-policy.js';
+import { resolvePublicAppUrl } from '../app-url.js';
 
 const ACTIVE_LEAD_STATUSES = new Set(['pending', 'in_progress']);
 const TERMINAL_LEAD_STATUSES = new Set([
@@ -484,6 +485,7 @@ async function schedulerTick({
 
       const isFollowUp = nextStepNum > 1;
       const variant = pickStepVariant(step, cl.variant_id, rng);
+      const resolvedBaseUrl = resolvePublicAppUrl({ baseUrl });
       const rendered = renderEmailTemplate({
         subjectTemplate: variant.subject,
         bodyTemplate: variant.body,
@@ -492,7 +494,7 @@ async function schedulerTick({
         campaignLeadId: cl.id,
         isFollowUp,
         step1Subject: cl.step1_subject,
-        baseUrl,
+        baseUrl: resolvedBaseUrl,
         rng,
       });
 

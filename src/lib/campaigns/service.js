@@ -2,6 +2,7 @@ import { withWorkerLock } from './worker-state.js';
 import crypto from 'node:crypto';
 import { getSharedRepository } from '../db/repository.js';
 import { renderEmailTemplate } from '../template/renderer.js';
+import { resolvePublicAppUrl } from '../app-url.js';
 
 const ACTIVE_CAMPAIGN_STATUSES = new Set(['running', 'scheduled']);
 const ACTIVE_LEAD_STATUSES = new Set(['pending', 'in_progress']);
@@ -367,6 +368,7 @@ async function launchCampaignUnlocked(campaignId, options = {}, repo = getShared
   if (!campaign.physical_address) {
     throw new Error('Compliance physical_address is required before launch.');
   }
+  resolvePublicAppUrl();
 
   const assignedInboxes = inboxes.filter(
     (i) => (campaign.inbox_ids_json || []).includes(i.id) && i.status === 'active'

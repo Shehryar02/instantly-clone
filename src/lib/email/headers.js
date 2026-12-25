@@ -1,3 +1,5 @@
+import { assertPublicUnsubscribeUrl } from '../app-url.js';
+
 export function validateMailHeaders(payload) {
   const values = [payload.to, payload.subject, payload.inbox?.email, payload.inbox?.display_name,
     payload.messageId, payload.inReplyTo, payload.threadId, payload.unsubscribeUrl,
@@ -6,5 +8,8 @@ export function validateMailHeaders(payload) {
     const error = new Error('Mail header contains forbidden control characters');
     error.definitivelyRejected = true;
     throw error;
+  }
+  if (payload.unsubscribeUrl) {
+    assertPublicUnsubscribeUrl(payload.unsubscribeUrl);
   }
 }

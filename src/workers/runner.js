@@ -4,6 +4,7 @@ import { runSchedulerTick } from '../lib/campaigns/scheduler.js';
 import { runReplyBounceWorker } from '../lib/campaigns/reply-worker.js';
 import { acquireWorkerOwnership, writeHeartbeat, requestWorkerShutdown, workerMode } from '../lib/campaigns/worker-state.js';
 import { outboundSendingEnabled } from '../lib/campaigns/sending-policy.js';
+import { resolvePublicAppUrl } from '../lib/app-url.js';
 import { getSharedRepository } from '../lib/db/repository.js';
 import { evaluateSystemAlerts } from '../lib/monitoring/health-monitor.js';
 
@@ -47,10 +48,20 @@ export async function main() {
   const shutdownTimeout = Number(process.env.WORKER_SHUTDOWN_TIMEOUT_MS || 30_000);
   if (!Number.isInteger(shutdownTimeout) || shutdownTimeout < 1 || shutdownTimeout > 300_000) throw new Error('WORKER_SHUTDOWN_TIMEOUT_MS must be between 1 and 300000');
   const ownership = await acquireWorkerOwnership();
-  if (!outboundSendingEnabled()) console.log('Outbound sending is disabled. Reconciliation and inbox diagnostics still run.');
+  if (!outboundSendingEnabled()) {
+    console.log('Outbound sending is disabled. Reconciliation and inbox diagnostics still run.');
+    try {
+      resolvePublicAppUrl();
+    } catch (err) {
+      console.warn(`[config] ${err.message}`);
+    }
+  } else {
+    resolvePublicAppUrl();
+  }
   // Fail startup before scheduling any work if heartbeat storage is unavailable.
   await writeHeartbeat('process', { running: true, outboundSendingEnabled: outboundSendingEnabled() });
   const worker = createWorkerLoop({
+    scheduler: () => runSchedulerTick({ baseUrl: process.env.NEXT_PUBLIC_APP_URL }),
     monitor: async () => {
       const repo = getSharedRepository();
       await evaluateSystemAlerts(repo);
@@ -73,5 +84,12 @@ export async function main() {
   await worker.cycle();
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => { console.error('Worker startup failed; verify configuration and persistent lock ownership'); process.exitCode = 1; });
+  main().catch((err) => {
+    if (err?.code === 'INVALID_PUBLIC_APP_URL') {
+      console.error(`Worker startup blocked: ${err.message}`);
+    } else {
+      console.error('Worker startup failed; verify configuration and persistent lock ownership');
+    }
+    process.exitCode = 1;
+  });
 }

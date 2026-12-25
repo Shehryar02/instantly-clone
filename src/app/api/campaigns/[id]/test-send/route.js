@@ -59,7 +59,7 @@ async function postUnlocked(req, { params }) {
     };
 
     const firstStep = campaign_steps.find((s) => s.campaign_id === id && Number(s.step_number) === 1);
-    const firstRendered = renderEmailTemplate({ subjectTemplate: body.first_subject ?? firstStep?.subject ?? '', bodyTemplate: '', lead: sampleLead, campaign: effectiveCampaign, baseUrl: new URL(req.url).origin });
+    const firstRendered = renderEmailTemplate({ previewMode: true, subjectTemplate: body.first_subject ?? firstStep?.subject ?? '', bodyTemplate: '', lead: sampleLead, campaign: effectiveCampaign });
     const rendered = renderEmailTemplate({
       isFollowUp: stepNumber > 1,
       step1Subject: firstRendered.subject,
@@ -67,7 +67,6 @@ async function postUnlocked(req, { params }) {
       bodyTemplate: body.body ?? step.body,
       lead: sampleLead,
       campaign: effectiveCampaign,
-      baseUrl: new URL(req.url).origin,
     });
 
     if (!rendered.ok) {

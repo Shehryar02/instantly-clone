@@ -3,10 +3,16 @@ import { beginDelivery, transitionDelivery, commitAcceptedDelivery, listDeliveri
 import { inboxHasCapacity } from './scheduler.js';
 import { sendWithRetry } from '../email/transport.js';
 import { assertOutboundSendingEnabled, assertRecipientAllowed } from './sending-policy.js';
+import { assertPublicUnsubscribeUrl, resolvePublicAppUrl } from '../app-url.js';
 
 export async function sendTestEmail({ repo, campaign, payload, requestId, sender, now = new Date() }) {
   assertOutboundSendingEnabled();
   assertRecipientAllowed(payload?.to);
+  if (payload?.unsubscribeUrl) {
+    assertPublicUnsubscribeUrl(payload.unsubscribeUrl);
+  } else {
+    resolvePublicAppUrl();
+  }
   return withWorkerLock(repo, async () => {
     const inbox = (await repo.getAll('inboxes')).find((row) => row.id === payload.inbox.id);
     if (!inbox || inbox.status !== 'active' || !inboxHasCapacity(inbox, campaign, now)) throw new Error('Test-send inbox is inactive or has reached its sending limit');

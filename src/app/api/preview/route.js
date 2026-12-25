@@ -12,7 +12,7 @@ export async function POST(req) {
     if (!step) return apiFailure(new Error('Select an existing email step to preview.'));
     const campaign = body.campaign || {};
     const lead = body.lead || {};
-    const first = renderEmailTemplate({ previewMode: true, subjectTemplate: steps[0]?.subject || '', bodyTemplate: '', lead, campaign, baseUrl: new URL(req.url).origin });
+    const first = renderEmailTemplate({ previewMode: true, subjectTemplate: steps[0]?.subject || '', bodyTemplate: '', lead, campaign });
     const result = renderEmailTemplate({
       previewMode: true,
       subjectTemplate: step.subject || '',
@@ -21,7 +21,6 @@ export async function POST(req) {
       campaign,
       isFollowUp: stepNumber > 1,
       step1Subject: first.subject,
-      baseUrl: new URL(req.url).origin,
     });
     return NextResponse.json(result);
   } catch (error) {

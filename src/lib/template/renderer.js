@@ -1,4 +1,5 @@
 import { signUnsubscribeToken } from '../crypto/tokens.js';
+import { resolvePreviewAppUrl, resolvePublicAppUrl } from '../app-url.js';
 
 /**
  * Builds a case-insensitive variable map from a lead record and its custom columns.
@@ -109,12 +110,7 @@ function escapeHtml(str) {
 }
 
 export function buildUnsubscribeUrl({ campaignId, campaignLeadId, leadId, email, baseUrl }) {
-  const origin = (
-    baseUrl ||
-    process.env.NEXT_PUBLIC_APP_URL ||
-    process.env.APP_URL ||
-    'http://localhost:3000'
-  ).replace(/\/+$/, '');
+  const origin = resolvePublicAppUrl({ baseUrl });
   const token = signUnsubscribeToken({
     cid: campaignId || '',
     clid: campaignLeadId || '',
@@ -177,13 +173,15 @@ export function renderEmailTemplate({
     };
   }
 
-  const unsubUrl = previewMode ? `${baseUrl || 'http://localhost:3000'}/api/unsubscribe?preview=1` : buildUnsubscribeUrl({
-    campaignId: campaign.id || '',
-    campaignLeadId,
-    leadId: lead.id || '',
-    email: lead.email || '',
-    baseUrl,
-  });
+  const unsubUrl = previewMode
+    ? `${resolvePreviewAppUrl({ baseUrl })}/api/unsubscribe?preview=1`
+    : buildUnsubscribeUrl({
+        campaignId: campaign.id || '',
+        campaignLeadId,
+        leadId: lead.id || '',
+        email: lead.email || '',
+        baseUrl,
+      });
 
   const unsubLabel = (campaign.unsubscribe_text || 'Unsubscribe').trim();
   const physicalAddress = (campaign.physical_address || '').trim();
