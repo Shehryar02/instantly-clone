@@ -243,12 +243,12 @@ export default function LandingProductPreview() {
       data-testid="landing-story-demo"
       data-stage={activeStage.id}
       data-playing={isPlaying ? 'true' : 'false'}
-      className="overflow-hidden rounded-[14px] border border-[#cbd5e1] bg-white shadow-[0_14px_36px_-12px_rgba(15,23,42,0.1)]"
+      className="overflow-hidden rounded-[16px] border border-[#cbd5e1]/90 bg-white shadow-[var(--of-shadow-md)]"
     >
       {/* Top Demo Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e2e8f0] bg-[#f8fafc] px-4 py-3.5 sm:px-6">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-          <span className="inline-flex items-center rounded-md border border-[#c7d7fe] bg-[#eff4ff] px-2.5 py-0.5 text-[12px] font-semibold uppercase tracking-wide text-[#155eef]">
+          <span className="inline-flex items-center rounded-full border border-[#c7d7fe] bg-[#eff4ff] px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-[#155eef]">
             Demo
           </span>
           <span className="text-[14px] font-semibold text-[#0f172a]">
@@ -270,7 +270,7 @@ export default function LandingProductPreview() {
               onClick={handleTogglePlay}
               aria-pressed={userPaused}
               aria-label={userPaused ? 'Play demo sequence' : 'Pause demo sequence'}
-              className="inline-flex min-h-[38px] items-center gap-2 rounded-[8px] border border-[#cbd5e1] bg-white px-3.5 text-[13px] font-semibold text-[#0f172a] hover:bg-[#f1f5f9] focus-visible:outline-2 focus-visible:outline-[#155eef] focus-visible:outline-offset-2 transition-colors"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-[10px] border border-[#cbd5e1] bg-white px-4 text-[13px] font-semibold text-[#0f172a] hover:bg-[#f1f5f9] focus-visible:outline-2 focus-visible:outline-[#155eef] focus-visible:outline-offset-2 transition-[transform,opacity] duration-[var(--of-dur-fast)] ease-[var(--of-ease-out)] active:scale-[0.985]"
             >
               {userPaused ? (
                 <>
@@ -315,7 +315,7 @@ export default function LandingProductPreview() {
                     type="button"
                     onClick={() => handleSelectStage(idx)}
                     aria-current={isCurrent ? 'step' : undefined}
-                    className={`w-full rounded-[10px] border px-3.5 py-3 text-left transition-[transform,opacity,background-color,border-color] duration-[var(--of-dur-base)] ease-[var(--of-ease-out)] focus-visible:outline-2 focus-visible:outline-[#155eef] focus-visible:outline-offset-2 ${
+                    className={`w-full rounded-[12px] border px-3.5 py-3 text-left transition-[transform,opacity] duration-[var(--of-dur-base)] ease-[var(--of-ease-out)] focus-visible:outline-2 focus-visible:outline-[#155eef] focus-visible:outline-offset-2 ${
                       isCurrent
                         ? 'border-[#155eef] bg-[#eff4ff]/70 shadow-[0_1px_3px_rgba(21,94,239,0.12)]'
                         : isReached

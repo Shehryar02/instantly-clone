@@ -61,3 +61,21 @@ test('Landing CSS configures smooth scroll, scroll-padding-top, and instant-pain
   assert.match(css, /\.of-landing-hero-h1/);
   assert.match(css, /\.of-landing-feature-card:focus-visible/);
 });
+
+test('Landing page (/) uses clean CSS/SVG visuals (no generated stock/screenshot images), accessible mobile menu, and 4-column footer with real links only', () => {
+  const pageSrc = read('src/app/page.jsx');
+  assert.equal(pageSrc.includes('/images/photos/'), false, 'Landing page should not use stock photos');
+  assert.equal(pageSrc.includes('/images/screenshots/'), false, 'Landing page should not use generated screenshots');
+  assert.equal(pageSrc.includes('next/image'), false, 'Landing page should rely on inline SVG/CSS visuals');
+
+  const headerSrc = read('src/components/SiteHeader.jsx');
+  assert.match(headerSrc, /Escape/, 'Mobile menu should close on Escape key');
+  assert.match(headerSrc, /aria-current/);
+  assert.match(headerSrc, /backdrop-blur/);
+
+  const footerSrc = read('src/components/SiteFooter.jsx');
+  for (const heading of ['Product', 'Resources', 'Company', 'Legal']) {
+    assert.ok(footerSrc.includes(heading), `Footer should include "${heading}" column`);
+  }
+  assert.equal(footerSrc.includes('href="#"'), false, 'Footer must not contain placeholder # links');
+});

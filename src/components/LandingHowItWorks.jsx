@@ -116,7 +116,7 @@ export default function LandingHowItWorks({ steps = [] }) {
               {/* Number node sitting on the track */}
               <div className="absolute left-0 top-0 lg:static lg:mb-5">
                 <span
-                  className={`inline-flex h-10 w-10 items-center justify-center rounded-lg border font-mono text-[14px] font-semibold transition-[transform,background-color,border-color,color] duration-[var(--of-dur-base)] ease-[var(--of-ease-out)] ${
+                  className={`inline-flex h-10 w-10 items-center justify-center rounded-[10px] border font-mono text-[14px] font-semibold transition-[transform,opacity] duration-[var(--of-dur-base)] ease-[var(--of-ease-out)] ${
                     isCurrent
                       ? 'border-[#155eef] bg-[#155eef] text-white scale-[1.04] shadow-[0_6px_16px_-4px_rgba(21,94,239,0.4)]'
                       : isReached
@@ -130,12 +130,12 @@ export default function LandingHowItWorks({ steps = [] }) {
 
               {/* Card body — ALWAYS 100% readable at full contrast */}
               <div
-                className={`rounded-[12px] border bg-white p-5 transition-[border-color,box-shadow] duration-[var(--of-dur-base)] ease-[var(--of-ease-out)] ${
+                className={`rounded-[16px] border bg-white p-6 ${
                   isCurrent
-                    ? 'border-[#155eef]/60 shadow-[0_8px_24px_-12px_rgba(21,94,239,0.22)]'
+                    ? 'border-[#155eef]/55 shadow-[0_12px_28px_-14px_rgba(21,94,239,0.24)]'
                     : isReached
-                      ? 'border-[#cbd5e1] shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
-                      : 'border-[#e2e8f0]'
+                      ? 'border-[#cbd5e1] shadow-[var(--of-shadow-sm)]'
+                      : 'border-[#e2e8f0] shadow-[var(--of-shadow-sm)]'
                 }`}
               >
                 <h3 className="of-h3">{step.title}</h3>
