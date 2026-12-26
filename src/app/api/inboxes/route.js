@@ -1,5 +1,6 @@
 import { withWorkerLock } from '@/lib/campaigns/worker-state';
 import { getEffectiveInboxCap } from '@/lib/campaigns/scheduler';
+import { buildPatchedInbox, resolveWarmupStartDate } from '@/lib/campaigns/schedule-math';
 import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { apiError, apiFailure, busyResponse, readJson } from '@/lib/api/http';
@@ -25,6 +26,10 @@ export async function GET() {
 async function POSTUnlocked(req) {
   const body = inboxCreateSchema.parse(await readJson(req));
   const now = new Date().toISOString();
+  const warmupEnabled = Boolean(body.warmup_enabled ?? false);
+  const warmupStartDate = warmupEnabled
+    ? resolveWarmupStartDate(body.warmup_start_date, now)
+    : (body.warmup_start_date ? resolveWarmupStartDate(body.warmup_start_date, now) : '');
   const inbox = {
     id: crypto.randomUUID(),
     email: body.email.trim().toLowerCase(),
@@ -35,8 +40,8 @@ async function POSTUnlocked(req) {
     daily_cap: Number(body.daily_cap ?? 30),
     hourly_cap: Number(body.hourly_cap ?? 10),
     timezone: body.timezone || 'UTC',
-    warmup_enabled: Boolean(body.warmup_enabled ?? false),
-    warmup_start_date: body.warmup_start_date || now,
+    warmup_enabled: warmupEnabled,
+    warmup_start_date: warmupStartDate,
     warmup_start_cap: Number(body.warmup_start_cap ?? 5),
     warmup_increment_per_day: Number(body.warmup_increment_per_day ?? 3),
     sent_today: 0,
@@ -67,20 +72,7 @@ async function PATCHUnlocked(req) {
   if (!existing) throw new Error('Inbox not found');
   if (body.daily_cap !== undefined && Number(body.daily_cap) < 1) throw new Error('Daily cap must be at least 1');
 
-  const updated = {
-    ...existing,
-    display_name: body.display_name ?? existing.display_name,
-    status: body.status ?? existing.status,
-    daily_cap: body.daily_cap !== undefined ? Number(body.daily_cap) : existing.daily_cap,
-    hourly_cap: body.hourly_cap !== undefined ? Number(body.hourly_cap) : (existing.hourly_cap || 10),
-    timezone: body.timezone ?? (existing.timezone || 'UTC'),
-    warmup_enabled: body.warmup_enabled !== undefined ? Boolean(body.warmup_enabled) : existing.warmup_enabled,
-    warmup_start_cap: body.warmup_start_cap !== undefined ? Number(body.warmup_start_cap) : existing.warmup_start_cap,
-    warmup_increment_per_day: body.warmup_increment_per_day !== undefined ? Number(body.warmup_increment_per_day) : existing.warmup_increment_per_day,
-    consecutive_errors: body.status === 'active' ? 0 : existing.consecutive_errors,
-    pause_reason: body.status === 'active' ? '' : body.pause_reason ?? existing.pause_reason,
-    credentials_json: body.credentials ?? existing.credentials_json,
-  };
+  const updated = buildPatchedInbox(existing, body);
 
   await repo.upsertRows('inboxes', [updated]);
   const { credentials_json: _hidden, ...safe } = updated;
@@ -100,7 +92,7 @@ async function DELETEUnlocked(req) {
 
 async function locked(handler, req) {
   try {
-    const result = await withWorkerLock(getSharedRepository(), () => handler(req));
+    const result = await withWorkerLock(getSharedRepository(), () => handler(req), { waitMs: 3_000 });
     if (result?.busy) return busyResponse();
     return result;
   } catch (error) {

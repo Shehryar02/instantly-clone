@@ -1,4 +1,6 @@
 import { withWorkerLock } from './worker-state.js';
+import { reopenDefinitivelyFailedDelivery } from './delivery-state.js';
+import { parseHhMm } from './schedule-math.js';
 import crypto from 'node:crypto';
 import { getSharedRepository } from '../db/repository.js';
 import { renderEmailTemplate } from '../template/renderer.js';
@@ -6,6 +8,8 @@ import { resolvePublicAppUrl } from '../app-url.js';
 
 const ACTIVE_CAMPAIGN_STATUSES = new Set(['running', 'scheduled']);
 const ACTIVE_LEAD_STATUSES = new Set(['pending', 'in_progress']);
+const VALID_SENDING_DAYS = new Set(['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']);
+const VALID_HHMM = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 
 function validateSettings(input) {
   for (const key of ['daily_limit', 'per_inbox_daily_cap', 'min_delay_sec', 'max_delay_sec', 'bounce_threshold_pct']) {
@@ -13,8 +17,26 @@ function validateSettings(input) {
   }
   if (Number(input.max_delay_sec) < Number(input.min_delay_sec)) throw new Error('Maximum delay must be at least the minimum delay');
   if (input.timezone) new Intl.DateTimeFormat('en', { timeZone: input.timezone }).format(new Date());
-  if (input.window_start && input.window_end && input.window_start >= input.window_end) throw new Error('Sending window end must be after its start');
-  if (input.sending_days && !input.sending_days.length) throw new Error('Select at least one sending day');
+  if (input.window_start !== undefined && !VALID_HHMM.test(String(input.window_start))) {
+    throw new Error('Sending window start must be a valid 24-hour time (HH:MM)');
+  }
+  if (input.window_end !== undefined && !VALID_HHMM.test(String(input.window_end))) {
+    throw new Error('Sending window end must be a valid 24-hour time (HH:MM)');
+  }
+  if (input.window_start && input.window_end) {
+    const startMin = parseHhMm(input.window_start, -1);
+    const endMin = parseHhMm(input.window_end, -1);
+    if (startMin >= endMin) throw new Error('Sending window end must be after its start');
+  }
+  if (input.sending_days !== undefined) {
+    if (!Array.isArray(input.sending_days) || !input.sending_days.length) {
+      throw new Error('Select at least one sending day');
+    }
+    const badDays = input.sending_days.filter((day) => !VALID_SENDING_DAYS.has(String(day)));
+    if (badDays.length > 0) {
+      throw new Error(`Invalid sending day(s): ${badDays.join(', ')}. Use Sun, Mon, Tue, Wed, Thu, Fri, Sat.`);
+    }
+  }
   if (Array.isArray(input.steps)) {
     input.steps.forEach((step, index) => {
       if (Number(step.step_number ?? index + 1) !== index + 1) throw new Error('Email steps must be numbered consecutively');
@@ -365,8 +387,10 @@ async function launchCampaignUnlocked(campaignId, options = {}, repo = getShared
   if (steps.some((step, index) => Number(step.step_number) !== index + 1 || !step.body?.trim())) throw new Error('Every sequence step needs a body and consecutive step number.');
   validateSettings({ ...campaign, sending_days: campaign.sending_days_json });
   if (!campaign_leads.some((lead) => lead.campaign_id === campaignId && ['pending', 'in_progress'].includes(lead.status))) throw new Error('Enroll at least one eligible lead before launch.');
-  if (!campaign.physical_address) {
-    throw new Error('Compliance physical_address is required before launch.');
+  if (!String(campaign.physical_address || '').trim()) {
+    throw new Error(
+      'Cannot launch campaign because compliance physical_address is missing. Email regulations require a physical mailing address in the footer. Edit the campaign Details to add your mailing address, then try launching again.'
+    );
   }
   resolvePublicAppUrl();
 
@@ -374,7 +398,9 @@ async function launchCampaignUnlocked(campaignId, options = {}, repo = getShared
     (i) => (campaign.inbox_ids_json || []).includes(i.id) && i.status === 'active'
   );
   if (assignedInboxes.length === 0) {
-    throw new Error('Campaign must have at least one active inbox before launch.');
+    throw new Error(
+      'Cannot launch campaign because no assigned sender mailbox is active. All selected mailboxes are paused, removed, or have authentication errors. Activate or reconnect a mailbox in Inboxes (or assign an active inbox in campaign Details), then try launching again.'
+    );
   }
 
   const leadById = new Map(leads.map((lead) => [lead.id, lead]));
@@ -387,17 +413,28 @@ async function launchCampaignUnlocked(campaignId, options = {}, repo = getShared
       continue;
     }
     for (const step of steps) {
-      const rendered = renderEmailTemplate({
-        previewMode: true,
-        subjectTemplate: step.subject,
-        bodyTemplate: step.body,
-        lead,
-        campaign,
-        isFollowUp: Number(step.step_number) > 1,
-        step1Subject: steps[0]?.subject || '',
-      });
-      for (const variable of rendered.missingVariables || []) {
-        problems.push({ leadId: lead.id, email: lead.email || '', variable });
+      const variants = Array.isArray(step.variants_json) && step.variants_json.length > 0
+        ? step.variants_json.map((v) => ({
+            subject: v.subject ?? step.subject,
+            body: v.body ?? step.body,
+          }))
+        : [{ subject: step.subject, body: step.body }];
+      const seenVars = new Set();
+      for (const variant of variants) {
+        const rendered = renderEmailTemplate({
+          previewMode: true,
+          subjectTemplate: variant.subject,
+          bodyTemplate: variant.body,
+          lead,
+          campaign,
+          isFollowUp: Number(step.step_number) > 1,
+          step1Subject: steps[0]?.subject || '',
+        });
+        for (const variable of rendered.missingVariables || []) {
+          if (seenVars.has(variable)) continue;
+          seenVars.add(variable);
+          problems.push({ leadId: lead.id, email: lead.email || '', variable });
+        }
       }
     }
   }
@@ -466,8 +503,8 @@ async function pauseCampaignUnlocked(
   return updated;
 }
 
-async function resumeCampaignUnlocked(campaignId, repo = getSharedRepository()) {
-  const campaigns = await repo.getAll('campaigns');
+async function resumeCampaignUnlocked(campaignId, repo = getSharedRepository(), clock = new Date()) {
+  const { campaigns, inboxes } = await repo.loadTables(['campaigns', 'inboxes']);
   const campaign = campaigns.find((c) => c.id === campaignId);
   if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
 
@@ -475,16 +512,193 @@ async function resumeCampaignUnlocked(campaignId, repo = getSharedRepository()) 
     throw new Error(`Only paused or scheduled campaigns can be resumed (current: ${campaign.status}).`);
   }
 
+  if (!String(campaign.physical_address || '').trim()) {
+    throw new Error(
+      'Cannot resume campaign because compliance physical_address is missing. Email regulations require a physical mailing address in the footer. Edit the campaign Details to add your mailing address, then try resuming again.'
+    );
+  }
+
+  resolvePublicAppUrl();
+
+  const assignedInboxes = inboxes.filter(
+    (i) => (campaign.inbox_ids_json || []).includes(i.id) && i.status === 'active'
+  );
+  if (assignedInboxes.length === 0) {
+    throw new Error(
+      'Cannot resume campaign because no assigned sender mailbox is active. All selected mailboxes are paused, removed, or have authentication errors. Activate or reconnect a mailbox in Inboxes (or assign an active inbox in campaign Details), then try resuming again.'
+    );
+  }
+
+  const now = clock.toISOString();
   const updated = {
     ...campaign,
     status: 'running',
     scheduled_at: '',
     pause_reason: '',
-    updated_at: new Date().toISOString(),
+    updated_at: now,
   };
 
-  await repo.upsertRows('campaigns', [updated]);
+  // Record a durable resume marker so bounce-rate auto-pause evaluates only a fresh post-resume window.
+  const resumeLog = {
+    id: crypto.randomUUID(),
+    campaign_id: campaign.id,
+    campaign_lead_id: '',
+    lead_id: '',
+    inbox_id: '',
+    step_number: 0,
+    variant_id: '',
+    event_type: 'campaign_resumed',
+    message_id: '',
+    thread_id: '',
+    error_message: campaign.pause_reason
+      ? `Resumed after: ${String(campaign.pause_reason).slice(0, 240)}`
+      : 'Resumed by user',
+    created_at: now,
+  };
+
+  await repo.flushBatch({
+    upserts: { campaigns: [updated] },
+    appends: { send_log: [resumeLog] },
+  });
   return updated;
+}
+
+/**
+ * Safely re-queues paused leads in a campaign while guaranteeing duplicate sends stay impossible.
+ * Strictly refuses any lead whose delivery journal is claimed, accepted, uncertain, or committed
+ * for the pending step, as well as any lead on the global suppression list.
+ */
+async function retryPausedLeadsUnlocked(
+  campaignId,
+  options = {},
+  repo = getSharedRepository(),
+  clock = new Date()
+) {
+  const { campaigns, campaign_steps, campaign_leads, leads, suppression_list } = await repo.loadTables([
+    'campaigns',
+    'campaign_steps',
+    'campaign_leads',
+    'leads',
+    'suppression_list',
+  ]);
+
+  const campaign = campaigns.find((c) => c.id === campaignId);
+  if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+  if (campaign.status === 'stopped') {
+    throw new Error(
+      'Cannot retry paused leads because this campaign is permanently stopped. Stopped campaigns cannot send again. Create a new campaign if you want to reach eligible leads.'
+    );
+  }
+
+  const steps = campaign_steps
+    .filter((s) => s.campaign_id === campaignId)
+    .sort((a, b) => Number(a.step_number) - Number(b.step_number));
+  const stepNums = new Set(steps.map((s) => Number(s.step_number)));
+
+  const leadMap = new Map(leads.map((l) => [l.id, l]));
+  const suppressionByEmail = new Map();
+  for (const s of suppression_list) {
+    const email = String(s.email || '').trim().toLowerCase();
+    if (email) suppressionByEmail.set(email, s.reason || 'suppressed');
+  }
+
+  const requestedIds = Array.isArray(options?.campaign_lead_ids) && options.campaign_lead_ids.length > 0
+    ? new Set(options.campaign_lead_ids.map((id) => String(id)))
+    : null;
+
+  const campaignEnrollments = campaign_leads.filter((cl) => cl.campaign_id === campaignId);
+  const candidates = requestedIds
+    ? campaignEnrollments.filter((cl) => requestedIds.has(cl.id))
+    : campaignEnrollments.filter((cl) => cl.status === 'paused');
+
+  const nowIso = clock.toISOString();
+  const toUpdate = [];
+  const retriedIds = [];
+  const refused = [];
+
+  for (const cl of candidates) {
+    const lead = leadMap.get(cl.lead_id);
+    const leadEmail = String(lead?.email || '').trim().toLowerCase();
+
+    if (cl.status !== 'paused') {
+      refused.push({
+        campaign_lead_id: cl.id,
+        lead_email: leadEmail,
+        code: 'NOT_PAUSED',
+        reason: `Lead is currently "${cl.status}", not paused, so it was not modified.`,
+      });
+      continue;
+    }
+
+    if (!lead || !leadEmail) {
+      refused.push({
+        campaign_lead_id: cl.id,
+        lead_email: leadEmail,
+        code: 'LEAD_NOT_FOUND',
+        reason: 'Cannot retry this lead because the lead record or email address is missing. Check the Leads list before retrying.',
+      });
+      continue;
+    }
+
+    if (suppressionByEmail.has(leadEmail)) {
+      const supReason = suppressionByEmail.get(leadEmail);
+      refused.push({
+        campaign_lead_id: cl.id,
+        lead_email: leadEmail,
+        code: 'SUPPRESSED',
+        reason: `Cannot retry ${leadEmail} because this address is on the global Suppression List (${supReason}). Suppressed contacts are never emailed again.`,
+      });
+      continue;
+    }
+
+    const nextStepNum = Number(cl.current_step || 0) + 1;
+    if (!stepNums.has(nextStepNum)) {
+      refused.push({
+        campaign_lead_id: cl.id,
+        lead_email: leadEmail,
+        code: 'NO_NEXT_STEP',
+        reason: `Cannot retry ${leadEmail} because all sequence steps have already been completed.`,
+      });
+      continue;
+    }
+
+    const reopen = await reopenDefinitivelyFailedDelivery(repo, cl.id, nextStepNum, clock);
+    if (!reopen.ok) {
+      refused.push({
+        campaign_lead_id: cl.id,
+        lead_email: leadEmail,
+        code: reopen.code,
+        blocked_state: reopen.blockedState,
+        reason: reopen.reason,
+      });
+      continue;
+    }
+
+    toUpdate.push({
+      ...cl,
+      status: Number(cl.current_step || 0) > 0 ? 'in_progress' : 'pending',
+      error_count: 0,
+      soft_bounce_count: 0,
+      last_error: '',
+      next_send_at: nowIso,
+      updated_at: nowIso,
+    });
+    retriedIds.push(cl.id);
+  }
+
+  if (toUpdate.length > 0) {
+    await repo.flushBatch({
+      upserts: { campaign_leads: toUpdate },
+    });
+  }
+
+  return {
+    campaign_id: campaignId,
+    retried_count: retriedIds.length,
+    refused_count: refused.length,
+    retried_ids: retriedIds,
+    refused,
+  };
 }
 
 async function deleteCampaignUnlocked(campaignId, repo = getSharedRepository()) {
@@ -577,6 +791,12 @@ export async function resumeCampaign(...args) {
   const repo = args[1] || getSharedRepository();
   args[1] = repo;
   const result = await withWorkerLock(repo, () => resumeCampaignUnlocked(...args));
+  if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
+  return result;
+}
+
+export async function retryPausedLeads(campaignId, options = {}, repo = getSharedRepository(), clock = new Date()) {
+  const result = await withWorkerLock(repo, () => retryPausedLeadsUnlocked(campaignId, options, repo, clock));
   if (result?.busy) throw new Error('Another operation is running. Please wait and retry.');
   return result;
 }

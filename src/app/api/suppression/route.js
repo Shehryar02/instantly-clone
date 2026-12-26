@@ -63,7 +63,7 @@ async function DELETEUnlocked(req) {
 
 async function locked(handler, req) {
   try {
-    const result = await withWorkerLock(getSharedRepository(), () => handler(req));
+    const result = await withWorkerLock(getSharedRepository(), () => handler(req), { waitMs: 3_000 });
     if (result?.busy) return busyResponse();
     return result;
   } catch (error) {

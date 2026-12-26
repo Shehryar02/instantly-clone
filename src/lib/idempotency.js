@@ -34,6 +34,12 @@ export function classifyTestSendFailure(status, data, fallback = 'Could not send
   const rawMessage = String(errObj?.message || (typeof data?.error === 'string' ? data.error : '') || fallback);
   const lower = rawMessage.toLowerCase();
 
+  if (errObj?.code === 'INVALID_PUBLIC_APP_URL' || lower.includes('next_public_app_url')) {
+    return {
+      message: rawMessage,
+      shouldResetRequestId: true,
+    };
+  }
   if (lower.includes('outbound sending is disabled') || errObj?.code === 'SENDING_DISABLED') {
     return {
       message: 'Outbound sending is disabled (safe mode). Enable OUTBOUND_SENDING_ENABLED=true on the server to send test emails.',

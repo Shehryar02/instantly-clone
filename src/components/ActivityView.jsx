@@ -20,7 +20,9 @@ const EVENT_TONES = {
   replied: { label: 'Replied', tone: 'green' },
   ooo_replied: { label: 'Out of office', tone: 'neutral' },
   bounced: { label: 'Bounced', tone: 'rose' },
+  soft_bounced: { label: 'Soft bounced', tone: 'amber' },
   unsubscribed: { label: 'Unsubscribed', tone: 'amber' },
+  campaign_resumed: { label: 'Resumed', tone: 'blue' },
   failed: { label: 'Failed', tone: 'rose' },
 };
 

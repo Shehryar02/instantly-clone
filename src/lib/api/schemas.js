@@ -152,3 +152,7 @@ export const testSendSchema = previewSchema.extend({
 export const pauseSchema = z.object({
   reason: z.string().optional(),
 }).passthrough();
+
+export const retryPausedSchema = z.object({
+  campaign_lead_ids: z.array(z.string().min(1)).optional(),
+}).passthrough();

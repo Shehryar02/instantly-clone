@@ -943,20 +943,35 @@ export default function CampaignWizardModal({
                       </div>
                     ) : null}
 
-                    <Field
-                      label={activeStepIdx === 0 ? 'Subject line' : 'Subject line (leave blank to reply in thread)'}
-                      htmlFor="step-subject"
-                      error={activeStepIdx === 0 ? errors.subject : ''}
-                      required={activeStepIdx === 0}
-                    >
-                      <Input
-                        id="step-subject"
-                        value={currentSeqStep.subject}
-                        error={activeStepIdx === 0 && Boolean(errors.subject)}
-                        placeholder={activeStepIdx === 0 ? 'Quick question for {{company|your team}}' : `Re: ${draft.steps[0]?.subject || 'Email 1 subject'}`}
-                        onChange={(e) => updateStepItem(activeStepIdx, { subject: e.target.value })}
-                      />
-                    </Field>
+                    {activeStepIdx === 0 ? (
+                      <Field
+                        label="Subject line"
+                        htmlFor="step-subject"
+                        error={errors.subject}
+                        required
+                      >
+                        <Input
+                          id="step-subject"
+                          value={currentSeqStep.subject}
+                          error={Boolean(errors.subject)}
+                          placeholder="Quick question for {{company|your team}}"
+                          onChange={(e) => updateStepItem(activeStepIdx, { subject: e.target.value })}
+                        />
+                      </Field>
+                    ) : (
+                      <Field
+                        label="Subject line (same-thread follow-up)"
+                        htmlFor="step-subject"
+                        hint="Follow-ups always reply in the same thread using Email 1's subject so replies stay grouped."
+                      >
+                        <Input
+                          id="step-subject"
+                          value={`Re: ${draft.steps[0]?.subject || 'Email 1 subject'}`}
+                          readOnly
+                          disabled
+                        />
+                      </Field>
+                    )}
 
                     <Field
                       label="Email body"
@@ -993,9 +1008,7 @@ export default function CampaignWizardModal({
                         <strong className="text-[#0f172a]">Subject:</strong>{' '}
                         {activeStepIdx === 0
                           ? renderLocalPreview(currentSeqStep.subject, sampleLead)
-                          : currentSeqStep.subject?.trim()
-                            ? renderLocalPreview(currentSeqStep.subject, sampleLead)
-                            : `Re: ${renderLocalPreview(draft.steps[0]?.subject, sampleLead)}`}
+                          : `Re: ${renderLocalPreview(draft.steps[0]?.subject, sampleLead)}`}
                       </span>
                       <span className="shrink-0">Sample: {sampleLead?.name || 'Maya Chen'}</span>
                     </div>

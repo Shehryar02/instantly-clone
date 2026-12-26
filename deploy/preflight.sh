@@ -32,7 +32,8 @@ else
 fi
 
 node --input-type=module -e '
-const names = ["DATABASE_URL","CRON_SECRET","CREDENTIALS_ENCRYPTION_KEY","UNSUBSCRIBE_SECRET","SESSION_SECRET","OUTBOUND_SENDING_ENABLED"];
+import { resolvePublicAppUrl, PUBLIC_APP_URL_ENV } from "./src/lib/app-url.js";
+const names = ["DATABASE_URL","NEXT_PUBLIC_APP_URL","CRON_SECRET","CREDENTIALS_ENCRYPTION_KEY","UNSUBSCRIBE_SECRET","SESSION_SECRET","OUTBOUND_SENDING_ENABLED"];
 const missing = names.filter((name) => !String(process.env[name] || "").trim());
 if (missing.length) { console.log("FAIL missing environment names: " + missing.join(", ")); process.exit(1); }
 const dbUrl = new URL(process.env.DATABASE_URL);
@@ -40,10 +41,17 @@ if (!["127.0.0.1", "localhost", "::1"].includes(dbUrl.hostname)) {
   console.log("FAIL DATABASE_URL host must be localhost/127.0.0.1");
   process.exit(1);
 }
+try {
+  resolvePublicAppUrl({ requirePublic: true });
+} catch (err) {
+  console.log("FAIL " + PUBLIC_APP_URL_ENV + ": " + err.message);
+  process.exit(1);
+}
 const sending = String(process.env.OUTBOUND_SENDING_ENABLED).trim().toLowerCase();
 if (!["0","false","no"].includes(sending)) { console.log("FAIL outbound sending must be disabled for initial deployment"); process.exit(1); }
 console.log("environment names: present");
 console.log("database host: localhost");
+console.log("public app URL: ok");
 console.log("outbound sending: disabled");
 ' || fail=1
 

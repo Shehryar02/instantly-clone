@@ -6,7 +6,9 @@ export function outboundSendingEnabled() {
 
 export function assertOutboundSendingEnabled() {
   if (outboundSendingEnabled()) return;
-  const error = new Error('Outbound sending is disabled. Set OUTBOUND_SENDING_ENABLED=true only after deployment validation.');
+  const error = new Error(
+    'Outbound email was not sent because OUTBOUND_SENDING_ENABLED is disabled (safe mode). Set OUTBOUND_SENDING_ENABLED=true in your server env file and restart web and worker only after deployment checks pass.'
+  );
   error.code = 'SENDING_DISABLED';
   throw error;
 }
@@ -27,14 +29,20 @@ function normalizeRecipientEmail(to) {
   return (match ? match[1] : str).trim().toLowerCase();
 }
 
-export function assertRecipientAllowed(to) {
+export function isRecipientAllowed(to) {
   const allowlist = parseSendAllowlist();
-  if (!allowlist) return;
+  if (!allowlist) return true;
   const email = normalizeRecipientEmail(to);
-  if (!email || !allowlist.has(email)) {
-    const error = new Error(`Recipient ${email || '(empty)'} is blocked by SEND_ALLOWLIST`);
-    error.code = 'RECIPIENT_NOT_ALLOWED';
-    error.definitivelyRejected = true;
-    throw error;
-  }
+  return Boolean(email && allowlist.has(email));
+}
+
+export function assertRecipientAllowed(to) {
+  if (isRecipientAllowed(to)) return;
+  const email = normalizeRecipientEmail(to);
+  const error = new Error(
+    `Recipient ${email || '(empty)'} is blocked by SEND_ALLOWLIST because only explicitly allowlisted addresses can receive mail right now. Add this address to SEND_ALLOWLIST or clear SEND_ALLOWLIST in your server env file and restart web and worker.`
+  );
+  error.code = 'RECIPIENT_NOT_ALLOWED';
+  error.definitivelyRejected = true;
+  throw error;
 }

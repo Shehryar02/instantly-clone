@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -72,7 +73,8 @@ export default function InboxesView({ onNotify }) {
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState('');
   const [testingForm, setTestingForm] = useState(false);
-  const [testResult, setTestResult] = useState({ status: 'idle', message: '' });
+  const [testResult, setTestResult] = useState({ status: 'idle', message: '', dns: null });
+  const [dnsByInboxId, setDnsByInboxId] = useState({});
   const [showSmtpPass, setShowSmtpPass] = useState(false);
   const [showImapPass, setShowImapPass] = useState(false);
   const [showGmailAdvanced, setShowGmailAdvanced] = useState(false);
@@ -87,7 +89,7 @@ export default function InboxesView({ onNotify }) {
   const updateForm = (patch) => {
     setForm((prev) => ({ ...prev, ...patch }));
     if (testResult.status !== 'idle') {
-      setTestResult({ status: 'idle', message: '' });
+      setTestResult({ status: 'idle', message: '', dns: null });
     }
   };
 
@@ -173,10 +175,12 @@ export default function InboxesView({ onNotify }) {
       : {
           smtp_host: form.smtp_host.trim(),
           smtp_port: Number(form.smtp_port),
+          smtp_secure: form.smtp_security === 'ssl_tls',
           smtp_user: form.smtp_user.trim() || form.email.trim(),
           smtp_pass: form.smtp_pass,
           imap_host: form.imap_host.trim(),
           imap_port: Number(form.imap_port),
+          imap_secure: form.imap_security === 'ssl_tls',
           imap_user: form.imap_user.trim() || form.email.trim(),
           imap_pass: form.imap_pass || form.smtp_pass,
         };
@@ -208,9 +212,15 @@ export default function InboxesView({ onNotify }) {
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(errorText(data, 'Connection test failed.'));
+          if (data.dns) {
+            setDnsByInboxId((prev) => ({ ...prev, [inbox.id]: data.dns }));
+          }
           return data;
         },
-        (data) => `${inbox.email}: ${data.details || 'Connection verified.'}`
+        (data) =>
+          data.dns?.warnings?.length
+            ? `${inbox.email}: ${data.details || 'Connection verified.'} (${data.dns.warnings.length} DNS warning${data.dns.warnings.length === 1 ? '' : 's'} — advisory only)`
+            : `${inbox.email}: ${data.details || 'Connection verified.'}`
       );
     } finally {
       setTestingId('');
@@ -220,7 +230,7 @@ export default function InboxesView({ onNotify }) {
   const handleTestFormConnection = async () => {
     if (!validateForm()) return;
     setTestingForm(true);
-    setTestResult({ status: 'testing', message: 'Testing connection…' });
+    setTestResult({ status: 'testing', message: 'Testing connection…', dns: null });
     try {
       const res = await fetch('/api/inboxes/test', {
         method: 'POST',
@@ -234,16 +244,16 @@ export default function InboxesView({ onNotify }) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         const msg = errorText(data, 'Connection test failed.');
-        setTestResult({ status: 'fail', message: msg });
+        setTestResult({ status: 'fail', message: msg, dns: null });
         onNotify?.('err', msg);
       } else {
         const msg = data.details || 'Connection verified.';
-        setTestResult({ status: 'pass', message: msg });
+        setTestResult({ status: 'pass', message: msg, dns: data.dns || null });
         onNotify?.('ok', `${form.email.trim()}: ${msg}`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Connection test failed.';
-      setTestResult({ status: 'fail', message: msg });
+      setTestResult({ status: 'fail', message: msg, dns: null });
       onNotify?.('err', msg);
     } finally {
       setTestingForm(false);
@@ -280,7 +290,7 @@ export default function InboxesView({ onNotify }) {
             if (!res.ok) throw new Error(errorText(data, 'Could not save mailbox.'));
             setForm(EMPTY_FORM);
             setFieldErrors({});
-            setTestResult({ status: 'idle', message: '' });
+            setTestResult({ status: 'idle', message: '', dns: null });
             setShowModal(false);
             dataChanged();
             return data;
@@ -415,6 +425,7 @@ export default function InboxesView({ onNotify }) {
             const sent = Number(inbox.sent_today || 0);
             const pct = Math.min(100, cap > 0 ? Math.round((sent / cap) * 100) : 0);
             const isActive = inbox.status === 'active';
+            const isAuthError = inbox.status === 'auth_error';
             const isNew = newInboxIds.has(inbox.id);
             return (
               <article
@@ -429,11 +440,19 @@ export default function InboxesView({ onNotify }) {
                       {inbox.provider === 'gmail_oauth' ? 'Gmail OAuth2' : 'SMTP / IMAP'} · {inbox.timezone || 'UTC'}
                     </p>
                   </div>
-                  <Badge tone={isActive ? 'green' : 'neutral'}>{isActive ? 'Active' : 'Paused'}</Badge>
+                  <Badge tone={isActive ? 'green' : isAuthError ? 'rose' : 'neutral'}>
+                    {isActive ? 'Active' : isAuthError ? 'Auth error' : 'Paused'}
+                  </Badge>
                 </div>
 
                 {inbox.pause_reason ? (
-                  <p className="rounded-[8px] border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-[13px] text-[#92400e]">
+                  <p
+                    className={`rounded-[8px] border px-3 py-2 text-[13px] ${
+                      isAuthError
+                        ? 'border-[#fecdd3] bg-[#fff1f2] text-[#9f1239]'
+                        : 'border-[#fde68a] bg-[#fffbeb] text-[#92400e]'
+                    }`}
+                  >
                     {inbox.pause_reason}
                   </p>
                 ) : null}
@@ -467,6 +486,29 @@ export default function InboxesView({ onNotify }) {
                         : 'Not polled yet'}
                     </span>
                   </div>
+                  {dnsByInboxId[inbox.id] ? (
+                    <div
+                      className={`mt-2 rounded-[8px] border px-3 py-2 text-[12px] ${
+                        dnsByInboxId[inbox.id].warnings?.length
+                          ? 'border-[#fde68a] bg-[#fffbeb] text-[#92400e]'
+                          : 'border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46]'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-2 font-medium">
+                        <span>DNS ({dnsByInboxId[inbox.id].domain}):</span>
+                        <span>MX {dnsByInboxId[inbox.id].mx?.status === 'ok' ? '✓' : '⚠'}</span>
+                        <span>SPF {dnsByInboxId[inbox.id].spf?.status === 'ok' ? '✓' : '⚠'}</span>
+                        <span>DMARC {dnsByInboxId[inbox.id].dmarc?.status === 'ok' ? '✓' : '⚠'}</span>
+                      </div>
+                      {dnsByInboxId[inbox.id].warnings?.length ? (
+                        <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                          {dnsByInboxId[inbox.id].warnings.map((warn) => (
+                            <li key={warn}>{warn}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#f1f5f9] pt-3">
@@ -535,7 +577,7 @@ export default function InboxesView({ onNotify }) {
           setShowModal(next);
           if (!next) {
             setFieldErrors({});
-            setTestResult({ status: 'idle', message: '' });
+            setTestResult({ status: 'idle', message: '', dns: null });
           }
         }}
         title="Connect inbox"
@@ -713,7 +755,10 @@ export default function InboxesView({ onNotify }) {
                     <Select
                       id="imap-sec"
                       value={form.imap_security}
-                      onChange={(e) => updateForm({ imap_security: e.target.value })}
+                      onChange={(e) => {
+                        const sec = e.target.value;
+                        updateForm({ imap_security: sec, imap_port: sec === 'ssl_tls' ? 993 : 143 });
+                      }}
                     >
                       <option value="ssl_tls">SSL / TLS</option>
                       <option value="starttls">STARTTLS</option>
@@ -852,6 +897,23 @@ export default function InboxesView({ onNotify }) {
               Enable gradual daily send-cap ramp
             </label>
           </div>
+
+          {testResult.status === 'pass' && testResult.dns?.warnings?.length ? (
+            <div
+              role="status"
+              className="rounded-[10px] border border-[#fde68a] bg-[#fffbeb] p-3.5 text-[12px] text-[#92400e] space-y-1.5"
+            >
+              <div className="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                Deliverability DNS warnings (advisory only — you can still save this inbox)
+              </div>
+              <ul className="list-disc space-y-1 pl-4">
+                {testResult.dns.warnings.map((warn) => (
+                  <li key={warn}>{warn}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
         </form>
       </Modal>
 

@@ -1,6 +1,7 @@
 import { withWorkerLock } from './worker-state.js';
 import crypto from 'node:crypto';
 import { verifyUnsubscribeToken } from '../crypto/tokens.js';
+
 export async function processUnsubscribe(token, repo) {
   const payload = verifyUnsubscribeToken(token);
   if (!payload || !payload.email) {
@@ -22,7 +23,7 @@ export async function processUnsubscribe(token, repo) {
       (payload.clid && cl.id === payload.clid) ||
       (payload.lid && cl.lead_id === payload.lid && ['pending', 'in_progress'].includes(cl.status));
 
-    if (matchesTarget) {
+    if (matchesTarget && cl.status !== 'unsubscribed') {
       cl.status = 'unsubscribed';
       cl.next_send_at = '';
       cl.updated_at = nowIso;
@@ -44,21 +45,28 @@ export async function processUnsubscribe(token, repo) {
     }
   }
 
-  const newSuppressions = [];
-  if (!suppression_list.some((s) => String(s.email).toLowerCase() === email)) {
-    newSuppressions.push({
-      id: `suppression:${crypto.createHash('sha256').update(email).digest('hex')}`,
-      email,
-      reason: 'unsubscribed',
-      source_campaign_id: payload.cid || '',
-      details: 'One-click unsubscribe link',
-      created_at: nowIso,
-    });
-  }
+  const alreadySuppressed = suppression_list.some(
+    (s) => String(s.email || '').trim().toLowerCase() === email
+  );
+  // Use a fresh UUID (rather than a static hash of email) so re-unsubscribing an address
+  // that was previously removed from suppression_list never collides with a stale append_journal.
+  const newSuppressions = alreadySuppressed
+    ? []
+    : [
+        {
+          id: crypto.randomUUID(),
+          email,
+          reason: 'unsubscribed',
+          source_campaign_id: payload.cid || '',
+          details: 'One-click unsubscribe link',
+          created_at: nowIso,
+        },
+      ];
 
   await repo.flushBatch({
-    upserts: { campaign_leads: dirtyLeads, suppression_list: newSuppressions },
+    upserts: { campaign_leads: dirtyLeads },
     appends: {
+      suppression_list: newSuppressions,
       send_log: newLogs,
     },
   });
@@ -66,12 +74,16 @@ export async function processUnsubscribe(token, repo) {
   return { ok: true, email };
 }
 
-
-export async function unsubscribeRequest(req, repo) {
+export async function unsubscribeRequest(req, repo, options = {}) {
   const urlToken = new URL(req.url).searchParams.get('token');
-  const body = req.headers.get('content-type')?.includes('application/x-www-form-urlencoded')
-    ? Object.fromEntries(new URLSearchParams(await req.text())) : await req.json().catch(() => ({}));
+  const contentType = req.headers.get('content-type') || '';
+  const body = contentType.includes('application/x-www-form-urlencoded')
+    ? Object.fromEntries(new URLSearchParams(await req.text()))
+    : await req.json().catch(() => ({}));
   const token = urlToken || body.token;
-  if (!verifyUnsubscribeToken(token)?.email) return { ok: false, status: 400, message: 'Invalid or expired unsubscribe token.' };
-  return withWorkerLock(repo, () => processUnsubscribe(token, repo));
+  if (!verifyUnsubscribeToken(token)?.email) {
+    return { ok: false, status: 400, message: 'Invalid or expired unsubscribe token.' };
+  }
+  const waitMs = options.waitMs !== undefined ? options.waitMs : 5_000;
+  return withWorkerLock(repo, () => processUnsubscribe(token, repo), { waitMs });
 }

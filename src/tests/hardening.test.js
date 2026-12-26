@@ -320,8 +320,13 @@ test('SEND_ALLOWLIST blocks non-allowlisted recipients at lowest send functions,
       rng: () => 0,
     });
     assert.equal(res.sent, 1);
-    assert.equal(res.failed, 1);
+    assert.equal(res.failed, 0);
+    assert.equal(res.allowlistBlocked, 1);
+    assert.equal(res.deferred, 1);
     assert.deepEqual(sentTo, ['allowed1@example.com']);
+    const { inboxes } = await repo.loadTables(['inboxes']);
+    assert.equal(inboxes[0].status, 'active');
+    assert.equal(inboxes[0].consecutive_errors, 0);
   } finally {
     delete process.env.SEND_ALLOWLIST;
   }

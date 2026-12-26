@@ -12,8 +12,7 @@ async function handle(req) {
   if (denied) return denied;
 
   try {
-    const baseUrl = new URL(req.url).origin;
-    const stats = await runSchedulerTick({ baseUrl });
+    const stats = await runSchedulerTick();
     await writeHeartbeat('scheduler', stats || {});
     return NextResponse.json({ ok: true, stats });
   } catch (error) {

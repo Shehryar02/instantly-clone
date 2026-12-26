@@ -8,13 +8,12 @@ import { withWorkerLock } from '../../../../../lib/campaigns/worker-state.js';
 import { SESSION_COOKIE, verifySessionToken } from '../../../../../lib/auth/session.js';
 import { originAllowed } from '../../../../../lib/auth/csrf.js';
 
-async function postUnlocked(req, { params }) {
+export async function handleTestSend(req, { params }, { repo = getSharedRepository(), sender } = {}) {
   try {
     const { id } = await params;
     const body = testSendSchema.parse(await readJson(req));
     const toEmail = body.to_email.trim().toLowerCase();
     const stepNumber = Number(body.step_number ?? 1);
-    const repo = getSharedRepository();
     const { campaigns, campaign_steps, leads, inboxes } = await repo.loadTables([
       'campaigns',
       'campaign_steps',
@@ -30,10 +29,29 @@ async function postUnlocked(req, { params }) {
     );
     if (!step) return apiFailure(new Error(`Step ${stepNumber} not found`));
 
-    const inbox =
-      (body.inbox_id ? inboxes.find((i) => i.id === body.inbox_id && i.status === 'active') : null) ||
-      inboxes.find((i) => (campaign.inbox_ids_json || []).includes(i.id) && i.status === 'active') ||
-      inboxes.find((i) => i.status === 'active');
+    let inbox = null;
+    if (body.inbox_id) {
+      const requested = inboxes.find((i) => i.id === body.inbox_id);
+      if (!requested) {
+        return apiError(
+          'not_found',
+          'Requested sender mailbox was not found. Select an active connected inbox in Inboxes and try sending the test again.',
+          404
+        );
+      }
+      if (requested.status !== 'active') {
+        return apiError(
+          'bad_request',
+          `Cannot send a test email from ${requested.email} because this mailbox is currently "${requested.status}". OutreachFlow will not silently fall back to another inbox. Activate ${requested.email} in Inboxes or select another active mailbox, then retry.`,
+          400
+        );
+      }
+      inbox = requested;
+    } else {
+      inbox =
+        inboxes.find((i) => (campaign.inbox_ids_json || []).includes(i.id) && i.status === 'active') ||
+        inboxes.find((i) => i.status === 'active');
+    }
 
     if (!inbox) return apiError('bad_request', 'No active inbox available for test send', 400);
 
@@ -73,14 +91,20 @@ async function postUnlocked(req, { params }) {
       return apiError('validation', 'Missing required template variables', 422, rendered.missingVariables);
     }
 
-    const sendRes = await sendTestEmail({ repo, campaign, requestId: body.request_id, payload: {
-      inbox,
-      to: toEmail,
-      subject: `[TEST] ${rendered.subject || 'Follow-up'}`,
-      text: rendered.text,
-      html: rendered.html,
-      unsubscribeUrl: rendered.unsubscribeUrl,
-    } });
+    const sendRes = await sendTestEmail({
+      repo,
+      campaign,
+      requestId: body.request_id,
+      ...(sender ? { sender } : {}),
+      payload: {
+        inbox,
+        to: toEmail,
+        subject: `[TEST] ${rendered.subject || 'Follow-up'}`,
+        text: rendered.text,
+        html: rendered.html,
+        unsubscribeUrl: rendered.unsubscribeUrl,
+      },
+    });
 
     if (!sendRes.ok) return apiError('send_failed', sendRes.error, 502);
 
@@ -101,7 +125,11 @@ export async function POST(req, context) {
   if (!verifySessionToken(cookie)) return apiError('unauthorized', 'Administrator sign-in required', 401);
   if (!originAllowed(req)) return apiError('csrf', 'Cross-origin request blocked', 403);
   try {
-    const result = await withWorkerLock(getSharedRepository(), () => postUnlocked(req, context));
+    const result = await withWorkerLock(
+      getSharedRepository(),
+      () => handleTestSend(req, context),
+      { waitMs: 3_000 }
+    );
     if (result?.busy) return apiError('busy', 'Workspace is busy; retry later', 409);
     return result;
   } catch (error) { return apiFailure(error, 'Test send failed'); }

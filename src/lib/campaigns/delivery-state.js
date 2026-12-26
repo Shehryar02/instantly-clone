@@ -1,8 +1,40 @@
 import crypto from 'node:crypto';
+import { inboxDayKey, inboxHourKey } from './schedule-math.js';
 
 const memory = new WeakMap();
 const digest = (key) => crypto.createHash('sha256').update(key).digest('hex');
 export const deliveryId = (key) => `delivery:${digest(key)}`;
+
+const FALLBACK_MESSAGE_ID_DOMAIN = 'outreachflow.invalid';
+const VALID_DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * Extracts and sanitizes a valid RFC 5322 domain for deterministic Message-IDs
+ * from a sender email address or hostname. Rejects control characters, whitespace,
+ * malformed labels, and RFC 2606 `.invalid` domains.
+ */
+export function sanitizeMessageIdDomain(senderEmailOrDomain) {
+  const raw = String(senderEmailOrDomain || '').trim();
+  if (!raw || /[\r\n\0]/.test(raw)) return '';
+  const candidate = (raw.includes('@') ? raw.slice(raw.lastIndexOf('@') + 1) : raw)
+    .trim()
+    .toLowerCase()
+    .replace(/^<+|>+$/g, '')
+    .replace(/^\.+|\.+$/g, '');
+  if (!candidate || candidate.length > 253 || /[\r\n\0\s<>@]/.test(candidate)) {
+    return '';
+  }
+  const labels = candidate.split('.');
+  if (labels.length < 2) return '';
+  if (!labels.every((label) => VALID_DOMAIN_LABEL.test(label))) return '';
+  if (labels[labels.length - 1] === 'invalid') return '';
+  return candidate;
+}
+
+export function buildDeterministicMessageId(key, senderEmailOrDomain) {
+  const domain = sanitizeMessageIdDomain(senderEmailOrDomain) || FALLBACK_MESSAGE_ID_DOMAIN;
+  return `<${digest(key)}@${domain}>`;
+}
 
 const storeFor = (repo) => {
   if (!memory.has(repo)) memory.set(repo, new Map());
@@ -85,6 +117,8 @@ export async function saveDelivery(repo, record) {
 }
 
 export async function beginDelivery(repo, key, metadata = {}) {
+  const { senderEmail, senderDomain, ...journalMetadata } = metadata;
+  const messageIdSeed = senderDomain || senderEmail;
   const canRetry = (existing) =>
     existing && existing.state === 'definitively_failed' && existing.retryable && Number(existing.attempt || 1) < 3;
 
@@ -92,15 +126,15 @@ export async function beginDelivery(repo, key, metadata = {}) {
     const store = storeFor(repo);
     const existing = await readDelivery(repo, key);
     if (existing && !canRetry(existing)) return { record: existing, created: false };
-    if (!existing && metadata.campaign_lead_id && metadata.step_number != null) {
+    if (!existing && journalMetadata.campaign_lead_id && journalMetadata.step_number != null) {
       for (const item of store.values()) {
-        if (item.campaign_lead_id === metadata.campaign_lead_id && item.step_number === metadata.step_number && !canRetry(item)) {
+        if (item.campaign_lead_id === journalMetadata.campaign_lead_id && item.step_number === journalMetadata.step_number && !canRetry(item)) {
           return { record: structuredClone(item), created: false };
         }
       }
     }
     const record = {
-      ...metadata,
+      ...journalMetadata,
       key,
       id: deliveryId(key),
       state: 'claimed',
@@ -109,7 +143,7 @@ export async function beginDelivery(repo, key, metadata = {}) {
       prior_attempts: existing
         ? [...(existing.prior_attempts || []), { attempt: existing.attempt, state: existing.state, evidence: existing.evidence || '', reason: existing.reason || '', updated_at: existing.updated_at }]
         : [],
-      messageId: existing?.messageId || `<${digest(key)}@outreachflow.invalid>`,
+      messageId: existing?.messageId || buildDeterministicMessageId(key, messageIdSeed),
       created_at: existing?.created_at || new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
@@ -120,12 +154,12 @@ export async function beginDelivery(repo, key, metadata = {}) {
   return repo.transaction(async (txRepo) => {
     const prisma = txRepo.prisma;
     let existingRow = await prisma.deliveryJournal.findUnique({ where: { key } });
-    if (!existingRow && metadata.campaign_lead_id && metadata.step_number != null) {
+    if (!existingRow && journalMetadata.campaign_lead_id && journalMetadata.step_number != null) {
       existingRow = await prisma.deliveryJournal.findUnique({
         where: {
           campaign_lead_id_step_number: {
-            campaign_lead_id: metadata.campaign_lead_id,
-            step_number: Number(metadata.step_number),
+            campaign_lead_id: journalMetadata.campaign_lead_id,
+            step_number: Number(journalMetadata.step_number),
           },
         },
       });
@@ -137,7 +171,7 @@ export async function beginDelivery(repo, key, metadata = {}) {
 
     const nowIso = new Date().toISOString();
     const record = {
-      ...metadata,
+      ...journalMetadata,
       key,
       id: deliveryId(key),
       state: 'claimed',
@@ -146,7 +180,7 @@ export async function beginDelivery(repo, key, metadata = {}) {
       prior_attempts: existing
         ? [...(existing.prior_attempts || []), { attempt: existing.attempt, state: existing.state, evidence: existing.evidence || '', reason: existing.reason || '', updated_at: existing.updated_at }]
         : [],
-      messageId: existing?.messageId || `<${digest(key)}@outreachflow.invalid>`,
+      messageId: existing?.messageId || buildDeterministicMessageId(key, messageIdSeed),
       created_at: existing?.created_at || nowIso,
       updated_at: nowIso,
     };
@@ -208,9 +242,93 @@ export async function listDeliveries(repo, { onlyOpen = false } = {}) {
   return rows.map(fromDbRow);
 }
 
+export const UNSAFE_RETRY_DELIVERY_STATES = new Set(['claimed', 'accepted', 'uncertain']);
+
+export async function listDeliveriesForCampaignLead(repo, campaignLeadId) {
+  if (!campaignLeadId) return [];
+  if (inMemory(repo)) {
+    return [...storeFor(repo).values()]
+      .filter((record) => record.campaign_lead_id === campaignLeadId)
+      .map((record) => structuredClone(record));
+  }
+  const rows = await repo.prisma.deliveryJournal.findMany({
+    where: { campaign_lead_id: campaignLeadId },
+  });
+  return rows.map(fromDbRow);
+}
+
+/**
+ * Safely reopens a definitively failed delivery journal so a paused lead can be retried.
+ * Strictly refuses any lead that has a claimed, accepted, uncertain, or unrecognized
+ * delivery journal on ANY step, or an already-committed journal for the target step.
+ */
+export async function reopenDefinitivelyFailedDelivery(repo, campaignLeadId, stepNumber, now = new Date()) {
+  const allForLead = await listDeliveriesForCampaignLead(repo, campaignLeadId);
+  const unsafe = allForLead.find(
+    (row) =>
+      UNSAFE_RETRY_DELIVERY_STATES.has(row.state) ||
+      !['committed', 'definitively_failed'].includes(row.state)
+  );
+  if (unsafe) {
+    const stepLabel = unsafe.step_number ?? stepNumber;
+    return {
+      ok: false,
+      code: 'UNSAFE_DELIVERY_STATE',
+      blockedState: unsafe.state,
+      stepNumber: stepLabel,
+      reason: `Cannot retry this lead because the delivery journal for step ${stepLabel} is "${unsafe.state}". The email may already have been sent or accepted by the provider, so retrying is blocked to prevent duplicate emails. Check your Sent folder and run npm run worker:recover to reconcile before taking further action.`,
+    };
+  }
+
+  const targetStep = Number(stepNumber);
+  const target = allForLead.find((row) => Number(row.step_number) === targetStep);
+  if (!target) {
+    return { ok: true, reopened: false };
+  }
+
+  if (target.state === 'committed') {
+    return {
+      ok: false,
+      code: 'ALREADY_COMMITTED',
+      blockedState: 'committed',
+      stepNumber: targetStep,
+      reason: `Cannot retry step ${targetStep} because its delivery journal is already marked "committed". That email was already delivered and recorded, so retrying is blocked to prevent duplicate emails. Review Activity to confirm delivery status.`,
+    };
+  }
+
+  const nowIso = now.toISOString();
+  const reopened = {
+    ...target,
+    state: 'definitively_failed',
+    retryable: true,
+    attempt: 0,
+    prior_attempts: [
+      ...(Array.isArray(target.prior_attempts) ? target.prior_attempts : []),
+      {
+        attempt: target.attempt,
+        state: target.state,
+        evidence: 'operator_retry_paused',
+        reason: target.reason || '',
+        updated_at: target.updated_at || nowIso,
+      },
+    ],
+    updated_at: nowIso,
+  };
+  await saveDelivery(repo, reopened);
+  return { ok: true, reopened: true, record: reopened };
+}
+
+async function findRowById(repo, tableName, id) {
+  if (!id) return null;
+  if (typeof repo.findById === 'function') {
+    return repo.findById(tableName, id);
+  }
+  const rows = await repo.getAll(tableName);
+  return rows.find((row) => row.id === id) || null;
+}
+
 async function pauseEnrollment(repo, record, reason) {
-  const rows = await repo.getAll('campaign_leads');
-  const lead = rows.find((row) => row.id === record.campaign_lead_id);
+  const lead = await findRowById(repo, 'campaign_leads', record.campaign_lead_id);
   if (lead && ['pending', 'in_progress', 'paused'].includes(lead.status)) {
     await repo.upsertRows('campaign_leads', [{ ...lead, status: 'paused', next_send_at: '', last_error: reason, updated_at: new Date().toISOString() }]);
   }
@@ -221,17 +339,15 @@ async function commitAcceptedDeliveryCore(repo, record, now = new Date()) {
   if (record.state !== 'accepted' || !record.snapshot?.log || (record.kind !== 'test' && !record.snapshot?.enrollment)) {
     throw new Error('Accepted delivery has no recoverable snapshot');
   }
-  let logs = await repo.getAll('send_log');
   const event = record.snapshot.log;
-  if (!logs.some((log) => log.id === event.id)) {
+  const existingLog = await findRowById(repo, 'send_log', event.id);
+  if (!existingLog) {
     if (record.log_write_started) throw new Error('Accepted delivery has an unresolved log append; reconciliation required');
     await transitionDelivery(repo, record, 'accepted', { log_write_started: true });
     await repo.appendRows('send_log', [event]);
-    logs = [...logs, event];
   }
   if (record.kind !== 'test') {
-    const enrollments = await repo.getAll('campaign_leads');
-    const current = enrollments.find((row) => row.id === record.campaign_lead_id);
+    const current = await findRowById(repo, 'campaign_leads', record.campaign_lead_id);
     if (!current) throw new Error('Enrollment was removed; accepted delivery requires operator reconciliation');
     const desired = record.snapshot.enrollment;
     const protectedState = ['replied', 'bounced', 'unsubscribed', 'stopped', 'skipped'].includes(current.status);
@@ -247,15 +363,25 @@ async function commitAcceptedDeliveryCore(repo, record, now = new Date()) {
       await repo.upsertRows('campaign_leads', [next]);
     }
   }
-  const inboxes = await repo.getAll('inboxes');
-  const inbox = inboxes.find((row) => row.id === event.inbox_id);
+  const inbox = await findRowById(repo, 'inboxes', event.inbox_id);
   if (!inbox) throw new Error('Accepted delivery inbox was removed; operator reconciliation required');
 
-  const { inboxDayKey, inboxHourKey } = await import('./scheduler.js');
   const day = inboxDayKey(inbox, now);
   const hour = inboxHourKey(inbox, now);
-  const sent = logs.filter((log) => log.inbox_id === inbox.id && ['sent', 'test_sent'].includes(log.event_type));
-  const unique = [...new Map(sent.map((log) => [log.id, log])).values()];
+  // Any timestamp belonging to `day` in any IANA timezone (UTC-12 to UTC+14 + DST) falls
+  // within 48h of `now`, avoiding unbounded full-table send_log scans inside transactions.
+  const sinceIso = new Date(now.getTime() - 48 * 3_600_000).toISOString();
+  const recentLogs =
+    typeof repo.findRecentInboxSendLogs === 'function'
+      ? await repo.findRecentInboxSendLogs(inbox.id, sinceIso)
+      : (await repo.getAll('send_log')).filter(
+          (log) => log.inbox_id === inbox.id && ['sent', 'test_sent'].includes(log.event_type)
+        );
+  const combined =
+    event.inbox_id === inbox.id && ['sent', 'test_sent'].includes(event.event_type)
+      ? [...recentLogs, event]
+      : recentLogs;
+  const unique = [...new Map(combined.map((log) => [log.id, log])).values()];
   const dayCount = unique.filter((log) => inboxDayKey(inbox, new Date(log.created_at)) === day).length;
   const hourCount = unique.filter((log) => inboxHourKey(inbox, new Date(log.created_at)) === hour).length;
   const counters = record.snapshot.inbox;
@@ -263,8 +389,16 @@ async function commitAcceptedDeliveryCore(repo, record, now = new Date()) {
     ...inbox,
     sent_today_date: day,
     sent_hour_key: hour,
-    sent_today: Math.max(dayCount, inbox.sent_today_date === day ? Number(inbox.sent_today || 0) : 0, counters?.sent_today_date === day ? counters.sent_today : 0),
-    sent_this_hour: Math.max(hourCount, inbox.sent_hour_key === hour ? Number(inbox.sent_this_hour || 0) : 0, counters?.sent_hour_key === hour ? counters.sent_this_hour : 0),
+    sent_today: Math.max(
+      dayCount,
+      inbox.sent_today_date === day ? Number(inbox.sent_today || 0) : 0,
+      counters?.sent_today_date === day ? Number(counters.sent_today || 0) : 0
+    ),
+    sent_this_hour: Math.max(
+      hourCount,
+      inbox.sent_hour_key === hour ? Number(inbox.sent_this_hour || 0) : 0,
+      counters?.sent_hour_key === hour ? Number(counters.sent_this_hour || 0) : 0
+    ),
     consecutive_errors: 0,
   };
   const alreadyApplied =
@@ -305,8 +439,7 @@ export async function reconcileDeliveries(repo, now = new Date()) {
       }
     } else {
       await pauseEnrollment(repo, record, 'Delivery uncertain; positive provider evidence is required before another attempt.');
-      const inboxes = await repo.getAll('inboxes');
-      const inbox = inboxes.find((row) => row.id === record.inbox_id);
+      const inbox = await findRowById(repo, 'inboxes', record.inbox_id);
       if (inbox) {
         await repo.upsertRows('inboxes', [{ ...inbox, status: 'paused', pause_reason: 'Uncertain delivery requires reconciliation' }]);
       }

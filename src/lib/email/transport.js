@@ -1,10 +1,44 @@
 import { assertOutboundSendingEnabled, assertRecipientAllowed } from '../campaigns/sending-policy.js';
+import { classifySmtpSendRejection } from '../campaigns/inbound-classifier.js';
 import { sendViaSmtp, pollViaImap, findImapThreadReply, findImapSentMessage, testSmtpImapConnection } from './smtp-imap.js';
 import { sendViaGmail, pollViaGmail, findGmailThreadReply, findGmailSentMessage, testGmailConnection } from './gmail.js';
+
+export function isRateLimitOrQuotaError(err) {
+  if (!err) return false;
+  const responseCode = Number(err.responseCode || err.response?.status || err.status || err.code || 0);
+  if (responseCode === 429) return true;
+  if (responseCode !== 403) return false;
+
+  const nestedErrors = [
+    ...(Array.isArray(err.errors) ? err.errors : []),
+    ...(Array.isArray(err.response?.data?.error?.errors) ? err.response.data.error.errors : []),
+  ];
+  const reasons = nestedErrors.map((item) => String(item?.reason || '').toLowerCase());
+  if (
+    reasons.some((r) =>
+      ['ratelimitexceeded', 'userratelimitexceeded', 'quotaexceeded', 'dailylimitexceeded', 'backenderror'].includes(r)
+    )
+  ) {
+    return true;
+  }
+
+  const msg = String(err.message || err.response?.data?.error?.message || '').toLowerCase();
+  return (
+    msg.includes('ratelimitexceeded') ||
+    msg.includes('userratelimitexceeded') ||
+    msg.includes('quotaexceeded') ||
+    msg.includes('dailylimitexceeded') ||
+    msg.includes('rate limit') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('too many requests') ||
+    msg.includes('user-rate limit')
+  );
+}
 
 export function isAuthError(err) {
   if (!err) return false;
   if (err.isAuthError) return true;
+  if (isRateLimitOrQuotaError(err)) return false;
   const code = String(err.code || '').toUpperCase();
   const responseCode = Number(err.responseCode || err.response?.status || err.status || err.code || 0);
   const msg = String(err.message || '').toLowerCase();
@@ -22,6 +56,7 @@ export function isAuthError(err) {
 }
 
 export function isTransientError(err) {
+  if (isRateLimitOrQuotaError(err)) return true;
   if (isAuthError(err)) return false;
   const smtp = Number(err?.responseCode || 0);
   if (smtp) return smtp >= 400 && smtp < 500;
@@ -126,13 +161,21 @@ export async function sendWithRetry(
     ? 'Gmail OAuth error (invalid_grant): the refresh_token is expired, revoked, or does not match your OAuth Client ID/Secret. Re-generate the refresh token or connect via SMTP + IMAP using a Gmail App Password.'
     : rawError;
   const uncertain = isUncertainError(lastError);
+  const auth = isAuthError(lastError);
+  const transient = uncertain || isTransientError(lastError);
+  const rejection = !uncertain && !auth && !transient
+    ? classifySmtpSendRejection(lastError)
+    : { isRecipientNonExistent: false, category: '' };
 
   return {
     ok: false,
+    code: lastError?.code || '',
     error: friendlyError,
-    isAuth: isAuthError(lastError),
-    isTransient: uncertain || isTransientError(lastError),
+    isAuth: auth,
+    isTransient: transient,
     uncertain,
+    isRecipientBounce: rejection.isRecipientNonExistent,
+    rejectionCategory: rejection.category,
     attempts: attempt + 1,
   };
 }

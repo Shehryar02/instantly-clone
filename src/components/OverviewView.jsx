@@ -32,7 +32,9 @@ function eventLabel(type) {
     case 'replied': return { label: 'Replied', tone: 'green' };
     case 'ooo_replied': return { label: 'Out of office', tone: 'neutral' };
     case 'bounced': return { label: 'Bounced', tone: 'rose' };
+    case 'soft_bounced': return { label: 'Soft bounced', tone: 'amber' };
     case 'unsubscribed': return { label: 'Unsubscribed', tone: 'amber' };
+    case 'campaign_resumed': return { label: 'Resumed', tone: 'blue' };
     case 'failed': return { label: 'Failed', tone: 'rose' };
     default: return { label: type || 'Event', tone: 'neutral' };
   }
@@ -280,6 +282,7 @@ export default function OverviewView({ onNavigate, onCreateCampaign }) {
                   const sent = Number(inbox.sent_today || 0);
                   const pct = Math.min(100, cap > 0 ? Math.round((sent / cap) * 100) : 0);
                   const isActive = inbox.status === 'active';
+                  const isAuthError = inbox.status === 'auth_error';
                   return (
                     <li key={inbox.id} className="py-3 space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -294,8 +297,8 @@ export default function OverviewView({ onNavigate, onCreateCampaign }) {
                           <span className="text-[13px] font-medium tabular-nums text-[#334155]">
                             {sent} / {cap} today
                           </span>
-                          <Badge tone={isActive ? 'green' : 'neutral'}>
-                            {isActive ? 'Active' : 'Paused'}
+                          <Badge tone={isActive ? 'green' : isAuthError ? 'rose' : 'neutral'}>
+                            {isActive ? 'Active' : isAuthError ? 'Auth error' : 'Paused'}
                           </Badge>
                         </div>
                       </div>

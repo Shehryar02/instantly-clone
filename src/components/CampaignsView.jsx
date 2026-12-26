@@ -346,6 +346,11 @@ export default function CampaignsView({
             {camp.pause_reason
               ? camp.pause_reason
               : `${camp.step_count || 1} step${(camp.step_count || 1) === 1 ? '' : 's'} · ${camp.timezone || 'UTC'}`}
+            {Number(camp.analytics?.paused || 0) > 0 ? (
+              <span className="ml-1.5 font-medium text-[#b45309]">
+                · {camp.analytics.paused} paused lead{Number(camp.analytics.paused) === 1 ? '' : 's'}
+              </span>
+            ) : null}
           </div>
         </div>
       ),

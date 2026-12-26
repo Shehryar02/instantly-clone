@@ -20,7 +20,7 @@ export async function sendTestEmail({ repo, campaign, payload, requestId, sender
     if (suppressed.some((row) => String(row.email).toLowerCase() === payload.to.toLowerCase())) throw new Error('Test recipient is suppressed');
     const unresolved = (await listDeliveries(repo)).some((row) => row.inbox_id === inbox.id && ['claimed','accepted','uncertain'].includes(row.state));
     if (unresolved) throw new Error('Reconcile unresolved inbox deliveries before sending a test');
-    const { record, created } = await beginDelivery(repo, `test:${campaign.id}:${requestId}`, { kind: 'test', inbox_id: inbox.id });
+    const { record, created } = await beginDelivery(repo, `test:${campaign.id}:${requestId}`, { kind: 'test', inbox_id: inbox.id, senderEmail: inbox.email });
     if (!created) throw new Error('This test request already exists; do not resend it');
     const result = await sendWithRetry({ ...payload, inbox, messageId: record.messageId }, { ...(sender ? { sender } : {}), maxRetries: 0 });
     if (!result.ok) {

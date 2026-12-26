@@ -209,6 +209,14 @@ function pickModelFields(tableName, obj) {
   }
 }
 
+function makeBusyError() {
+  const err = new Error(
+    'This action could not run right now because another workspace operation or background worker is in progress. Wait a few seconds and retry.'
+  );
+  err.code = 'WORKSPACE_BUSY';
+  return err;
+}
+
 export class DatabaseRepository {
   constructor(options = {}) {
     this._prisma = options.prisma || null;
@@ -222,7 +230,10 @@ export class DatabaseRepository {
   }
 
   async transaction(fn) {
-    return this.prisma.$transaction(async (tx) => fn(new DatabaseRepository({ prisma: tx }), tx));
+    return this.prisma.$transaction(
+      async (tx) => fn(new DatabaseRepository({ prisma: tx }), tx),
+      { maxWait: 10_000, timeout: 15_000 }
+    );
   }
 
   async loadTables(tableNames) {
@@ -239,9 +250,35 @@ export class DatabaseRepository {
     return rows.map((row) => normalizeRecordForRead(tableName, row));
   }
 
+  async findById(tableName, id) {
+    if (!id) return null;
+    const model = MODEL_BY_TABLE[tableName];
+    if (!model) throw new Error(`Unknown table: ${tableName}`);
+    const row = await this.prisma[model].findUnique({ where: { id } });
+    return row ? normalizeRecordForRead(tableName, row) : null;
+  }
+
+  async findRecentInboxSendLogs(inboxId, sinceIso) {
+    if (!inboxId) return [];
+    const rows = await this.prisma.sendLog.findMany({
+      where: {
+        inbox_id: inboxId,
+        event_type: { in: ['sent', 'test_sent'] },
+        ...(sinceIso ? { created_at: { gte: String(sinceIso) } } : {}),
+      },
+      select: {
+        id: true,
+        inbox_id: true,
+        event_type: true,
+        created_at: true,
+      },
+    });
+    return rows;
+  }
+
   async upsertRows(tableName, records, keyField = 'id') {
     const result = await withWorkerLock(this, () => this._upsertRows(tableName, records, keyField));
-    if (result?.busy) throw new Error('Workspace mutation is busy; retry the request later');
+    if (result?.busy) throw makeBusyError();
     return result;
   }
 
@@ -285,7 +322,7 @@ export class DatabaseRepository {
 
   async appendRows(tableName, records) {
     const result = await withWorkerLock(this, () => this._appendRows(tableName, records));
-    if (result?.busy) throw new Error('Workspace mutation is busy; retry the request later');
+    if (result?.busy) throw makeBusyError();
     return result;
   }
 
@@ -294,22 +331,48 @@ export class DatabaseRepository {
     const model = MODEL_BY_TABLE[tableName];
     if (!model) throw new Error(`Unknown table: ${tableName}`);
 
-    const existing = await this.prisma[model].findMany({
-      select: tableName === 'campaign_leads' ? { id: true, campaign_id: true, lead_id: true } : { id: true },
-    });
-    const seen = new Set(
-      existing.map((row) =>
-        tableName === 'campaign_leads' ? `${row.campaign_id}:${row.lead_id}` : row.id
-      )
+    const validRecords = records.filter((record) => Boolean(record?.id));
+    if (validRecords.length === 0) return { appended: 0 };
+
+    const recordIds = Array.from(new Set(validRecords.map((r) => r.id)));
+    let existing = [];
+    if (tableName === 'campaign_leads') {
+      const campIds = Array.from(new Set(validRecords.map((r) => r.campaign_id).filter(Boolean)));
+      const leadIds = Array.from(new Set(validRecords.map((r) => r.lead_id).filter(Boolean)));
+      existing = await this.prisma[model].findMany({
+        where: {
+          OR: [
+            { id: { in: recordIds } },
+            ...(campIds.length && leadIds.length
+              ? [{ campaign_id: { in: campIds }, lead_id: { in: leadIds } }]
+              : []),
+          ],
+        },
+        select: { id: true, campaign_id: true, lead_id: true },
+      });
+    } else {
+      existing = await this.prisma[model].findMany({
+        where: { id: { in: recordIds } },
+        select: { id: true },
+      });
+    }
+
+    const seenIds = new Set(existing.map((row) => row.id));
+    const seenComposite = new Set(
+      tableName === 'campaign_leads'
+        ? existing.map((row) => `${row.campaign_id}:${row.lead_id}`)
+        : []
     );
 
     const rows = [];
-    for (const record of records) {
-      const key = tableName === 'campaign_leads'
-        ? `${record.campaign_id}:${record.lead_id}`
-        : record.id;
-      if (!record.id || seen.has(key)) continue;
-      seen.add(key);
+    for (const record of validRecords) {
+      if (seenIds.has(record.id)) continue;
+      if (tableName === 'campaign_leads') {
+        const compKey = `${record.campaign_id}:${record.lead_id}`;
+        if (seenComposite.has(compKey)) continue;
+        seenComposite.add(compKey);
+      }
+      seenIds.add(record.id);
       rows.push(pickModelFields(tableName, record));
     }
 
@@ -321,7 +384,7 @@ export class DatabaseRepository {
 
   async deleteWhere(tableName, predicate) {
     const result = await withWorkerLock(this, () => this._deleteWhere(tableName, predicate));
-    if (result?.busy) throw new Error('Workspace mutation is busy; retry the request later');
+    if (result?.busy) throw makeBusyError();
     return result;
   }
 
@@ -339,7 +402,7 @@ export class DatabaseRepository {
 
   async flushBatch({ upserts = {}, appends = {} }) {
     const result = await withWorkerLock(this, () => this._flushBatch({ upserts, appends }));
-    if (result?.busy) throw new Error('Workspace mutation is busy; retry the request later');
+    if (result?.busy) throw makeBusyError();
     return result;
   }
 
@@ -375,6 +438,30 @@ export class InMemoryRepository {
 
   async getAll(tableName) {
     return (this.tables[tableName] || []).map((r) => structuredClone(r));
+  }
+
+  async findById(tableName, id) {
+    if (!id) return null;
+    const found = (this.tables[tableName] || []).find((r) => r.id === id);
+    return found ? structuredClone(found) : null;
+  }
+
+  async findRecentInboxSendLogs(inboxId, sinceIso) {
+    if (!inboxId) return [];
+    const cutoff = sinceIso ? String(sinceIso) : '';
+    return (this.tables.send_log || [])
+      .filter(
+        (log) =>
+          log.inbox_id === inboxId &&
+          ['sent', 'test_sent'].includes(log.event_type) &&
+          (!cutoff || String(log.created_at || '') >= cutoff)
+      )
+      .map((log) => ({
+        id: log.id,
+        inbox_id: log.inbox_id,
+        event_type: log.event_type,
+        created_at: log.created_at,
+      }));
   }
 
   async upsertRows(tableName, records, keyField = 'id') {

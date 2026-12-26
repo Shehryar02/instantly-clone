@@ -16,7 +16,7 @@ export async function POST(req) {
   try {
     const body = bodySchema.parse(await readJson(req));
     if (body.worker === 'scheduler') {
-      const stats = await runSchedulerTick({ baseUrl: new URL(req.url).origin });
+      const stats = await runSchedulerTick();
       await writeHeartbeat('scheduler', stats || {});
       return NextResponse.json({ ok: true, stats });
     }

@@ -41,6 +41,7 @@ export async function POST(req, { params }) {
     const step1Subject =
       stepNumber > 1 && step1
         ? renderEmailTemplate({
+            previewMode: true,
             subjectTemplate: step1.subject,
             bodyTemplate: step1.body,
             lead: sampleLead,
@@ -57,6 +58,7 @@ export async function POST(req, { params }) {
     };
 
     const rendered = renderEmailTemplate({
+      previewMode: true,
       subjectTemplate: body.subject ?? step.subject,
       bodyTemplate: body.body ?? step.body,
       lead: sampleLead,

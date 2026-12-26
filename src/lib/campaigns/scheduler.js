@@ -4,8 +4,46 @@ import crypto from 'node:crypto';
 import { getSharedRepository } from '../db/repository.js';
 import { renderEmailTemplate } from '../template/renderer.js';
 import { findThreadReply, sendWithRetry } from '../email/transport.js';
-import { outboundSendingEnabled } from './sending-policy.js';
+import { outboundSendingEnabled, isRecipientAllowed } from './sending-policy.js';
 import { resolvePublicAppUrl } from '../app-url.js';
+import { redactSecrets } from '../engine-errors.js';
+import { buildCleanReferences, isValidRfcMessageId, normalizeMessageId } from '../email/headers.js';
+import { classifyIncomingMessage, extractReplyText } from './inbound-classifier.js';
+import {
+  computeStableInboxDelaySec,
+  getZonedClock,
+  isWithinSendingWindow,
+  getEffectiveInboxCap,
+  getNormalizedInboxSentToday,
+  inboxDayKey,
+  inboxHourKey,
+  sentThisHour,
+  inboxHasCapacity,
+} from './schedule-math.js';
+
+export {
+  computeStableInboxDelaySec,
+  getZonedClock,
+  isWithinSendingWindow,
+  getEffectiveInboxCap,
+  inboxDayKey,
+  inboxHourKey,
+  sentThisHour,
+  inboxHasCapacity,
+};
+
+export const DEFAULT_MIN_BOUNCE_SAMPLE = 20;
+export const DEFAULT_EARLY_STOP_BOUNCES = 3;
+export const DEFAULT_EARLY_STOP_RATE_PCT = 15;
+
+/**
+ * Exponential backoff for transient send failures before a lead is paused.
+ * Attempt 1 -> 15 min, Attempt 2 -> 60 min, Attempt 3+ -> 4 hours (capped).
+ */
+export function computeTransientRetryBackoffMs(errorCount) {
+  const attempt = Math.max(1, Number(errorCount || 1));
+  return Math.min(4 * 3_600_000, Math.pow(4, attempt - 1) * 15 * 60_000);
+}
 
 const ACTIVE_LEAD_STATUSES = new Set(['pending', 'in_progress']);
 const TERMINAL_LEAD_STATUSES = new Set([
@@ -15,135 +53,6 @@ const TERMINAL_LEAD_STATUSES = new Set([
   'completed',
   'skipped',
 ]);
-
-/**
- * Returns `{ weekday: 'Mon', timeMinutes: 570, dateKey: '2026-11-29' }` in the given IANA timezone.
- */
-export function getZonedClock(date, timeZone = 'UTC') {
-  const tz = timeZone || 'UTC';
-  let parts;
-  try {
-    const formatter = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz,
-      weekday: 'short',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    parts = formatter.formatToParts(date);
-  } catch {
-    // Fallback to UTC if an invalid timezone string was stored on a lead
-    const formatter = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'UTC',
-      weekday: 'short',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    parts = formatter.formatToParts(date);
-  }
-
-  const map = {};
-  for (const p of parts) {
-    map[p.type] = p.value;
-  }
-
-  const hour = Number(map.hour === '24' ? 0 : map.hour);
-  const minute = Number(map.minute);
-  return {
-    weekday: map.weekday, // Mon, Tue, Wed, Thu, Fri, Sat, Sun
-    timeMinutes: hour * 60 + minute,
-    hour,
-    dateKey: `${map.year}-${map.month}-${map.day}`,
-  };
-}
-
-function parseHhMm(str, fallbackMinutes) {
-  const match = String(str || '').match(/^(\d{1,2}):(\d{2})$/);
-  if (!match) return fallbackMinutes;
-  return Number(match[1]) * 60 + Number(match[2]);
-}
-
-export function isWithinSendingWindow(campaign, lead, now) {
-  const tz =
-    campaign.timezone_mode === 'per_lead' && lead?.timezone
-      ? lead.timezone
-      : campaign.timezone || 'UTC';
-
-  const clock = getZonedClock(now, tz);
-  const allowedDays = Array.isArray(campaign.sending_days_json)
-    ? campaign.sending_days_json
-    : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-
-  if (!allowedDays.includes(clock.weekday)) {
-    return { allowed: false, reason: `outside_day:${clock.weekday}`, dateKey: clock.dateKey };
-  }
-
-  const startMin = parseHhMm(campaign.window_start, 9 * 60);
-  const endMin = parseHhMm(campaign.window_end, 17 * 60);
-
-  if (clock.timeMinutes < startMin || clock.timeMinutes > endMin) {
-    return { allowed: false, reason: 'outside_window', dateKey: clock.dateKey };
-  }
-
-  return { allowed: true, dateKey: clock.dateKey };
-}
-
-/**
- * Computes effective inbox daily cap accounting for warm-up ramp.
- */
-export function getEffectiveInboxCap(inbox, campaign, now) {
-  let cap = Number(inbox.daily_cap ?? 30);
-
-  if (inbox.warmup_enabled) {
-    const startCap = Number(inbox.warmup_start_cap ?? 5);
-    const increment = Number(inbox.warmup_increment_per_day ?? 3);
-    const startMs = inbox.warmup_start_date ? new Date(inbox.warmup_start_date).getTime() : now.getTime();
-    const daysElapsed = Math.max(0, Math.floor((now.getTime() - startMs) / 86_400_000));
-    const rampedCap = startCap + daysElapsed * increment;
-    cap = Math.min(cap, rampedCap);
-  }
-
-  if (campaign?.per_inbox_daily_cap > 0) {
-    cap = Math.min(cap, Number(campaign.per_inbox_daily_cap));
-  }
-
-  return Math.max(0, cap);
-}
-
-function getNormalizedInboxSentToday(inbox, todayDateKey) {
-  if (inbox.sent_today_date !== todayDateKey) return 0;
-  return Number(inbox.sent_today || 0);
-}
-
-export function inboxDayKey(inbox, now) {
-  return getZonedClock(now, inbox?.timezone || 'UTC').dateKey;
-}
-
-export function inboxHourKey(inbox, now) {
-  const clock = getZonedClock(now, inbox?.timezone || 'UTC');
-  return `${clock.dateKey}T${String(clock.hour).padStart(2, '0')}`;
-}
-
-export function sentThisHour(inbox, now) {
-  if (inbox.sent_hour_key !== inboxHourKey(inbox, now)) return 0;
-  return Number(inbox.sent_this_hour || 0);
-}
-
-export function inboxHasCapacity(inbox, campaign, now) {
-  const dayKey = inboxDayKey(inbox, now);
-  const cap = getEffectiveInboxCap(inbox, campaign, now);
-  if (getNormalizedInboxSentToday(inbox, dayKey) >= cap) return false;
-  const hourlyCap = Number(inbox.hourly_cap ?? 10);
-  if (hourlyCap > 0 && sentThisHour(inbox, now) >= hourlyCap) return false;
-  return true;
-}
 
 function pickStepVariant(step, existingVariantId, rng = Math.random) {
   const variants = Array.isArray(step.variants_json) ? step.variants_json : [];
@@ -211,24 +120,87 @@ function randomBetween(min, max, rng = Math.random) {
 }
 
 /**
- * Evaluates campaign bounce rate and auto-pauses if above threshold.
+ * Evaluates campaign bounce rate over unique contacted leads and unique bounced leads.
+ * - After a campaign is resumed (`campaign_resumed` event), only events in the fresh
+ *   post-resume window are evaluated so resuming after list cleanup works cleanly.
+ * - Includes an early-stop rail for small lists: even before `minSample` unique contacts
+ *   are reached, >= 3 unique bounces at a high bounce rate (>= max(15%, 3x threshold))
+ *   auto-pauses immediately so a dead small list cannot keep burning reputation.
  */
-export function evaluateBounceThreshold(campaign, sendLogs, minSample = 5) {
+export function evaluateBounceThreshold(campaign, sendLogs, minSample = DEFAULT_MIN_BOUNCE_SAMPLE) {
   const logs = sendLogs.filter((l) => l.campaign_id === campaign.id);
-  const sent = logs.filter((l) => l.event_type === 'sent').length;
-  const bounced = logs.filter((l) => l.event_type === 'bounced').length;
 
-  if (sent < minSample) return { exceeded: false, sent, bounced, ratePct: 0 };
+  let latestResume = null;
+  for (let i = 0; i < logs.length; i += 1) {
+    const log = logs[i];
+    if (log.event_type !== 'campaign_resumed') continue;
+    const ts = Date.parse(log.created_at || '');
+    const safeTs = Number.isFinite(ts) ? ts : 0;
+    if (!latestResume || safeTs > latestResume.ts || (safeTs === latestResume.ts && i > latestResume.idx)) {
+      latestResume = { ts: safeTs, idx: i, iso: log.created_at || '' };
+    }
+  }
 
-  const ratePct = (bounced / sent) * 100;
+  const contactedLeads = new Set();
+  const bouncedLeads = new Set();
+
+  for (let i = 0; i < logs.length; i += 1) {
+    const log = logs[i];
+    if (log.event_type !== 'sent' && log.event_type !== 'bounced') continue;
+    if (latestResume) {
+      const ts = Date.parse(log.created_at || '');
+      const safeTs = Number.isFinite(ts) ? ts : 0;
+      if (safeTs < latestResume.ts || (safeTs === latestResume.ts && i <= latestResume.idx)) {
+        continue;
+      }
+    }
+    const leadKey = log.campaign_lead_id || log.lead_id || log.id || `row:${i}`;
+    contactedLeads.add(leadKey);
+    if (log.event_type === 'bounced') {
+      bouncedLeads.add(leadKey);
+    }
+  }
+
+  const sent = contactedLeads.size;
+  const bounced = bouncedLeads.size;
   const threshold = Number(campaign.bounce_threshold_pct ?? 4);
+  const effectiveMinSample = Math.max(1, Number(minSample ?? DEFAULT_MIN_BOUNCE_SAMPLE));
+  const minBounces = effectiveMinSample >= 20 ? 2 : 1;
+  const rawRatePct = sent > 0 ? (bounced / sent) * 100 : 0;
+  const ratePct = Number(rawRatePct.toFixed(2));
+  const earlyStopRatePct = Math.max(DEFAULT_EARLY_STOP_RATE_PCT, threshold * 3);
+
+  if (sent < effectiveMinSample) {
+    const earlyStop = bounced >= DEFAULT_EARLY_STOP_BOUNCES && rawRatePct >= earlyStopRatePct;
+    return {
+      exceeded: earlyStop,
+      earlyStop,
+      sent,
+      contacted: sent,
+      bounced,
+      ratePct: earlyStop ? ratePct : 0,
+      threshold,
+      windowStartedAt: latestResume?.iso || '',
+    };
+  }
+
   return {
-    exceeded: ratePct > threshold,
+    exceeded: bounced >= minBounces && rawRatePct > threshold,
+    earlyStop: false,
     sent,
+    contacted: sent,
     bounced,
-    ratePct: Number(ratePct.toFixed(2)),
+    ratePct,
     threshold,
+    windowStartedAt: latestResume?.iso || '',
   };
+}
+
+export function formatBounceAutoPauseReason(bounceCheck) {
+  const scope = bounceCheck.earlyStop
+    ? `early bounce stop triggered at ${bounceCheck.ratePct}% (${bounceCheck.bounced} of ${bounceCheck.sent} unique leads)`
+    : `bounce rate reached ${bounceCheck.ratePct}% (${bounceCheck.bounced} of ${bounceCheck.sent} unique leads, limit ${bounceCheck.threshold}%)`;
+  return `Auto-paused because ${scope}. Clean unverified addresses from your lead list, then click Resume to monitor a fresh sending window.`;
 }
 
 /**
@@ -243,10 +215,14 @@ async function schedulerTick({
   maxRetries = 2,
   maxInboxConsecutiveErrors = 3,
   maxLeadErrors = 3,
-  minBounceSample = 5,
+  minBounceSample = DEFAULT_MIN_BOUNCE_SAMPLE,
+  oooDelayDays = 3,
   baseUrl,
   replyLookup = findThreadReply,
 } = {}) {
+  // Validate the canonical public app URL before loading or mutating any state.
+  const resolvedBaseUrl = resolvePublicAppUrl({ baseUrl });
+
   const tables = await repo.loadTables([
     'campaigns',
     'campaign_steps',
@@ -289,14 +265,29 @@ async function schedulerTick({
     arr.sort((a, b) => Number(a.step_number) - Number(b.step_number));
   }
 
-  // Track last sent timestamp per inbox (from send_log) to enforce human delay pacing
+  // Track last sent timestamp per inbox, prior sent RFC Message-IDs per lead, and seen inbound IDs
   const lastInboxSentMs = new Map();
+  const sentMessageIdsByCl = new Map();
+  const seenInboundIds = new Set();
   for (const log of send_log) {
-    if (log.event_type === 'sent' && log.inbox_id && log.created_at) {
-      const ts = new Date(log.created_at).getTime();
-      const prev = lastInboxSentMs.get(log.inbox_id) || 0;
-      if (ts > prev) lastInboxSentMs.set(log.inbox_id, ts);
+    if (log.message_id) {
+      seenInboundIds.add(normalizeMessageId(log.message_id));
     }
+    if (log.event_type === 'sent') {
+      if (log.inbox_id && log.created_at) {
+        const ts = new Date(log.created_at).getTime();
+        const prev = lastInboxSentMs.get(log.inbox_id) || 0;
+        if (ts > prev) lastInboxSentMs.set(log.inbox_id, ts);
+      }
+      if (log.campaign_lead_id && isValidRfcMessageId(log.message_id)) {
+        const list = sentMessageIdsByCl.get(log.campaign_lead_id) || [];
+        list.push({ step: Number(log.step_number || 0), at: String(log.created_at || ''), id: log.message_id.trim() });
+        sentMessageIdsByCl.set(log.campaign_lead_id, list);
+      }
+    }
+  }
+  for (const list of sentMessageIdsByCl.values()) {
+    list.sort((a, b) => (a.step !== b.step ? a.step - b.step : a.at.localeCompare(b.at)));
   }
 
   // Track campaign sent counts today in each campaign's timezone
@@ -317,14 +308,32 @@ async function schedulerTick({
   const dirtyCampaigns = new Map();
   const dirtyCampaignLeads = new Map();
   const dirtyInboxes = new Map();
+  const dirtyLeads = new Map();
+  const newSuppressions = [];
   const newLogs = [];
+
+  const addSuppression = (email, reason, sourceCampaignId, details) => {
+    const norm = String(email || '').trim().toLowerCase();
+    if (!norm || suppressionReasonByEmail.has(norm)) return;
+    suppressionReasonByEmail.set(norm, reason);
+    newSuppressions.push({
+      id: crypto.randomUUID(),
+      email: norm,
+      reason,
+      source_campaign_id: sourceCampaignId || '',
+      details: redactSecrets(details || '').slice(0, 300),
+      created_at: nowIso,
+    });
+  };
 
   const stats = {
     processed: 0,
     sent: 0,
     skipped: 0,
     failed: 0,
+    bounced: 0,
     deferred: 0,
+    allowlistBlocked: 0,
     autoPausedCampaigns: 0,
     autoPausedInboxes: 0,
     completedCampaigns: 0,
@@ -342,7 +351,7 @@ async function schedulerTick({
     const bounceCheck = evaluateBounceThreshold(campaign, send_log, minBounceSample);
     if (bounceCheck.exceeded) {
       campaign.status = 'paused';
-      campaign.pause_reason = `Auto-paused: bounce rate ${bounceCheck.ratePct}% exceeded ${bounceCheck.threshold}%`;
+      campaign.pause_reason = formatBounceAutoPauseReason(bounceCheck);
       campaign.updated_at = nowIso;
       dirtyCampaigns.set(campaign.id, campaign);
       stats.autoPausedCampaigns += 1;
@@ -483,9 +492,16 @@ async function schedulerTick({
         continue;
       }
 
+      // Check SEND_ALLOWLIST before choosing an inbox, polling replies, or claiming a delivery journal.
+      // Blocked leads are deferred cleanly without touching inbox error counters or poisoning journals.
+      if (!isRecipientAllowed(leadEmail)) {
+        stats.deferred += 1;
+        stats.allowlistBlocked += 1;
+        continue;
+      }
+
       const isFollowUp = nextStepNum > 1;
       const variant = pickStepVariant(step, cl.variant_id, rng);
-      const resolvedBaseUrl = resolvePublicAppUrl({ baseUrl });
       const rendered = renderEmailTemplate({
         subjectTemplate: variant.subject,
         bodyTemplate: variant.body,
@@ -525,7 +541,12 @@ async function schedulerTick({
       const isInboxOffCooldown = (inboxId) => {
         const lastSentForInbox = lastInboxSentMs.get(inboxId) || 0;
         if (lastSentForInbox === 0) return true;
-        const requiredDelaySec = randomBetween(campaign.min_delay_sec, campaign.max_delay_sec, rng);
+        const requiredDelaySec = computeStableInboxDelaySec({
+          inboxId,
+          lastSentMs: lastSentForInbox,
+          minDelaySec: campaign.min_delay_sec,
+          maxDelaySec: campaign.max_delay_sec,
+        });
         return nowMs - lastSentForInbox >= requiredDelaySec * 1000;
       };
 
@@ -550,30 +571,237 @@ async function schedulerTick({
         continue;
       }
 
+      const priorMessageIds = isFollowUp
+        ? buildCleanReferences(
+            [cl.thread_id, ...(sentMessageIdsByCl.get(cl.id) || []).map((item) => item.id)],
+            cl.message_id
+          )
+        : [];
+
       if (nextStepNum > 1) {
         try {
-          const reply = await replyLookup({ inbox: chosenInbox, messageId: cl.message_id, threadId: cl.thread_id });
+          const reply = await replyLookup({
+            inbox: chosenInbox,
+            messageId: cl.message_id,
+            messageIds: priorMessageIds,
+            threadId: cl.thread_id,
+          });
           if (reply) {
-            cl.status = 'replied';
-            cl.next_send_at = '';
-            cl.updated_at = nowIso;
-            dirtyCampaignLeads.set(cl.id, cl);
-            newLogs.push({
-              id: crypto.randomUUID(),
-              campaign_id: campaign.id,
-              campaign_lead_id: cl.id,
-              lead_id: lead.id,
-              inbox_id: chosenInbox.id,
-              step_number: nextStepNum,
-              variant_id: variant.variantId,
-              event_type: 'replied',
-              message_id: reply.messageId || '',
-              thread_id: cl.thread_id || '',
-              error_message: 'Reply found before follow-up',
-              created_at: nowIso,
-            });
-            stats.skipped += 1;
-            continue;
+            const inboundMsgId = String(reply.messageId || '').trim();
+            const normInboundId = inboundMsgId ? normalizeMessageId(inboundMsgId) : '';
+            const alreadyLogged = Boolean(normInboundId && seenInboundIds.has(normInboundId));
+            if (normInboundId) seenInboundIds.add(normInboundId);
+
+            const classification = classifyIncomingMessage(reply, { inboxEmail: chosenInbox.email });
+
+            if (classification.kind === 'ooo') {
+              if (!alreadyLogged) {
+                const currentNext = cl.next_send_at ? new Date(cl.next_send_at).getTime() : nowMs;
+                cl.next_send_at = new Date(Math.max(nowMs, currentNext) + oooDelayDays * 86_400_000).toISOString();
+                cl.updated_at = nowIso;
+                dirtyCampaignLeads.set(cl.id, cl);
+                newLogs.push({
+                  id: crypto.randomUUID(),
+                  campaign_id: campaign.id,
+                  campaign_lead_id: cl.id,
+                  lead_id: lead.id,
+                  inbox_id: chosenInbox.id,
+                  step_number: cl.current_step || nextStepNum,
+                  variant_id: cl.variant_id || variant.variantId,
+                  event_type: 'ooo_replied',
+                  message_id: inboundMsgId,
+                  thread_id: cl.thread_id || '',
+                  error_message: `Delayed ${oooDelayDays}d on OOO (detected before follow-up)`,
+                  created_at: nowIso,
+                });
+              }
+              stats.deferred += 1;
+              continue;
+            }
+
+            if (classification.kind === 'bounce' && classification.bounceClass === 'soft') {
+              if (!alreadyLogged) {
+                const count = Number(cl.soft_bounce_count || 0) + 1;
+                cl.soft_bounce_count = count;
+                cl.updated_at = nowIso;
+                if (count >= 3) {
+                  cl.status = 'paused';
+                  cl.next_send_at = '';
+                  cl.last_error = 'Soft bounce limit reached after 3 attempts (detected before follow-up).';
+                } else {
+                  const delayMs = Math.pow(2, count) * 3_600_000;
+                  const base = cl.next_send_at ? new Date(cl.next_send_at).getTime() : nowMs;
+                  cl.next_send_at = new Date(Math.max(nowMs, base) + delayMs).toISOString();
+                  cl.last_error = `Soft bounce ${count} of 3 (detected before follow-up)`;
+                }
+                dirtyCampaignLeads.set(cl.id, cl);
+                newLogs.push({
+                  id: crypto.randomUUID(),
+                  campaign_id: campaign.id,
+                  campaign_lead_id: cl.id,
+                  lead_id: lead.id,
+                  inbox_id: chosenInbox.id,
+                  step_number: cl.current_step || nextStepNum,
+                  variant_id: cl.variant_id || variant.variantId,
+                  event_type: 'soft_bounced',
+                  message_id: inboundMsgId,
+                  thread_id: cl.thread_id || '',
+                  error_message: cl.last_error,
+                  created_at: nowIso,
+                });
+              }
+              stats.deferred += 1;
+              continue;
+            }
+
+            if (classification.kind === 'bounce' && classification.bounceClass === 'policy') {
+              const reason = redactSecrets(reply.subject || reply.text || 'Policy or spam rejection').slice(0, 220);
+              cl.status = 'paused';
+              cl.next_send_at = '';
+              cl.last_error = `Follow-up paused because a prior email received a policy/spam rejection (${reason}). This lead was not suppressed because the address may still be valid. Review SPF/DKIM/DMARC and email content before retrying.`;
+              cl.updated_at = nowIso;
+              dirtyCampaignLeads.set(cl.id, cl);
+              if (!alreadyLogged) {
+                newLogs.push({
+                  id: crypto.randomUUID(),
+                  campaign_id: campaign.id,
+                  campaign_lead_id: cl.id,
+                  lead_id: lead.id,
+                  inbox_id: chosenInbox.id,
+                  step_number: cl.current_step || nextStepNum,
+                  variant_id: cl.variant_id || variant.variantId,
+                  event_type: 'failed',
+                  message_id: inboundMsgId,
+                  thread_id: cl.thread_id || '',
+                  error_message: cl.last_error,
+                  created_at: nowIso,
+                });
+              }
+              stats.skipped += 1;
+              continue;
+            }
+
+            if (classification.kind === 'bounce') {
+              if (campaign.stop_on_bounce !== false) {
+                cl.status = 'bounced';
+                cl.next_send_at = '';
+              }
+              cl.updated_at = nowIso;
+              dirtyCampaignLeads.set(cl.id, cl);
+              lead.verification = 'Invalid';
+              dirtyLeads.set(lead.id, lead);
+              addSuppression(leadEmail, 'bounced', campaign.id, reply.subject || reply.text || 'Hard bounce');
+              stats.bounced += 1;
+              if (!alreadyLogged) {
+                const bounceLog = {
+                  id: crypto.randomUUID(),
+                  campaign_id: campaign.id,
+                  campaign_lead_id: cl.id,
+                  lead_id: lead.id,
+                  inbox_id: chosenInbox.id,
+                  step_number: cl.current_step || nextStepNum,
+                  variant_id: cl.variant_id || variant.variantId,
+                  event_type: 'bounced',
+                  message_id: inboundMsgId,
+                  thread_id: cl.thread_id || '',
+                  error_message: redactSecrets(reply.subject || 'Delivery bounce found before follow-up'),
+                  created_at: nowIso,
+                };
+                newLogs.push(bounceLog);
+                send_log.push(bounceLog);
+                const bounceCheckNow = evaluateBounceThreshold(campaign, send_log, minBounceSample);
+                if (bounceCheckNow.exceeded && campaign.status === 'running') {
+                  campaign.status = 'paused';
+                  campaign.pause_reason = formatBounceAutoPauseReason(bounceCheckNow);
+                  campaign.updated_at = nowIso;
+                  dirtyCampaigns.set(campaign.id, campaign);
+                  stats.autoPausedCampaigns += 1;
+                }
+              }
+              stats.skipped += 1;
+              continue;
+            }
+
+            if (classification.kind === 'unsubscribe') {
+              if (campaign.stop_on_unsubscribe !== false) {
+                cl.status = 'unsubscribed';
+                cl.next_send_at = '';
+              }
+              cl.updated_at = nowIso;
+              dirtyCampaignLeads.set(cl.id, cl);
+              addSuppression(leadEmail, 'unsubscribed', campaign.id, reply.text || reply.subject || 'Unsubscribed by reply');
+              if (!alreadyLogged) {
+                newLogs.push({
+                  id: crypto.randomUUID(),
+                  campaign_id: campaign.id,
+                  campaign_lead_id: cl.id,
+                  lead_id: lead.id,
+                  inbox_id: chosenInbox.id,
+                  step_number: cl.current_step || nextStepNum,
+                  variant_id: cl.variant_id || variant.variantId,
+                  event_type: 'unsubscribed',
+                  message_id: inboundMsgId,
+                  thread_id: cl.thread_id || '',
+                  error_message: 'Unsubscribe reply found before follow-up',
+                  created_at: nowIso,
+                });
+              }
+              stats.skipped += 1;
+              continue;
+            }
+
+            // Human reply
+            const suppressionReason = classification.isNegative ? 'negative_reply' : 'warm_lead';
+            if (!alreadyLogged) {
+              newLogs.push({
+                id: crypto.randomUUID(),
+                campaign_id: campaign.id,
+                campaign_lead_id: cl.id,
+                lead_id: lead.id,
+                inbox_id: chosenInbox.id,
+                step_number: cl.current_step || nextStepNum,
+                variant_id: cl.variant_id || variant.variantId,
+                event_type: 'replied',
+                message_id: inboundMsgId,
+                thread_id: cl.thread_id || '',
+                error_message: suppressionReason,
+                created_at: nowIso,
+              });
+            }
+
+            if (campaign.stop_on_reply !== false) {
+              cl.status = 'replied';
+              cl.next_send_at = '';
+              cl.updated_at = nowIso;
+              dirtyCampaignLeads.set(cl.id, cl);
+              for (const otherCl of campaign_leads) {
+                if (
+                  otherCl.id !== cl.id &&
+                  otherCl.lead_id === lead.id &&
+                  ['pending', 'in_progress'].includes(otherCl.status)
+                ) {
+                  otherCl.status = 'replied';
+                  otherCl.next_send_at = '';
+                  otherCl.updated_at = nowIso;
+                  dirtyCampaignLeads.set(otherCl.id, otherCl);
+                }
+              }
+              addSuppression(leadEmail, suppressionReason, campaign.id, extractReplyText(reply.text) || reply.subject || 'Reply found before follow-up');
+              stats.skipped += 1;
+              continue;
+            }
+
+            // stop_on_reply === false: only stop/suppress if explicitly negative; otherwise continue sending follow-up
+            if (classification.isNegative) {
+              addSuppression(leadEmail, 'negative_reply', campaign.id, extractReplyText(reply.text) || reply.subject);
+              cl.status = 'skipped';
+              cl.skip_reason = 'suppressed:negative_reply';
+              cl.next_send_at = '';
+              cl.updated_at = nowIso;
+              dirtyCampaignLeads.set(cl.id, cl);
+              stats.skipped += 1;
+              continue;
+            }
           }
         } catch {
           stats.deferred += 1;
@@ -587,10 +815,23 @@ async function schedulerTick({
         stats.deferred += 1;
         break;
       }
-      const { record: delivery, created } = await beginDelivery(repo, `${campaign.id}:${cl.id}:${step.id || nextStepNum}:${nextStepNum}`, { campaign_lead_id: cl.id, step_number: nextStepNum, inbox_id: chosenInbox.id, legacyKey: `${campaign.id}:${cl.id}:${nextStepNum}` });
+      const { record: delivery, created } = await beginDelivery(
+        repo,
+        `${campaign.id}:${cl.id}:${step.id || nextStepNum}:${nextStepNum}`,
+        {
+          campaign_lead_id: cl.id,
+          step_number: nextStepNum,
+          inbox_id: chosenInbox.id,
+          senderEmail: chosenInbox.email,
+          legacyKey: `${campaign.id}:${cl.id}:${nextStepNum}`,
+        }
+      );
       if (!created) {
         cl.status = 'paused';
-        cl.last_error = 'An earlier delivery may have succeeded. Verify the Sent folder before retrying this lead.';
+        cl.last_error =
+          delivery.state === 'definitively_failed'
+            ? `Previous send attempt failed permanently (${redactSecrets(delivery.reason || 'provider rejected delivery')}). The email was not sent. Review the rejection reason before retrying.`
+            : 'An earlier delivery may have succeeded. Verify the Sent folder before retrying this lead.';
         dirtyCampaignLeads.set(cl.id, cl);
         stats.deferred += 1;
         continue;
@@ -605,8 +846,8 @@ async function schedulerTick({
           subject: rendered.subject,
           text: rendered.text,
           html: rendered.html,
-          inReplyTo: isFollowUp ? cl.message_id : '',
-          references: isFollowUp ? [cl.thread_id, cl.message_id].filter(Boolean) : [],
+          inReplyTo: isFollowUp && isValidRfcMessageId(cl.message_id) ? cl.message_id : '',
+          references: isFollowUp ? priorMessageIds : [],
           threadId: isFollowUp ? cl.thread_id : '',
           unsubscribeUrl: rendered.unsubscribeUrl,
         },
@@ -618,33 +859,109 @@ async function schedulerTick({
       );
 
       if (!sendResult.ok) {
-        await transitionDelivery(repo, delivery, sendResult.uncertain ? 'uncertain' : 'definitively_failed', { retryable: !sendResult.uncertain && sendResult.isTransient, reason: sendResult.error });
+        if (sendResult.code === 'RECIPIENT_NOT_ALLOWED') {
+          await transitionDelivery(repo, delivery, 'definitively_failed', {
+            retryable: true,
+            reason: sendResult.error,
+          });
+          stats.deferred += 1;
+          stats.allowlistBlocked += 1;
+          continue;
+        }
+        const safeError = redactSecrets(sendResult.error) || 'Mail provider rejected the send.';
+        await transitionDelivery(repo, delivery, sendResult.uncertain ? 'uncertain' : 'definitively_failed', {
+          retryable: !sendResult.uncertain && (sendResult.isTransient || sendResult.isAuth),
+          reason: safeError,
+        });
+
+        // ENG-10: Only suppress/bounce a lead when the provider unambiguously proves the recipient does not exist.
+        // Never increment inbox consecutive_errors for an invalid recipient address.
+        if (sendResult.isRecipientBounce) {
+          stats.bounced += 1;
+          if (campaign.stop_on_bounce !== false) {
+            cl.status = 'bounced';
+            cl.next_send_at = '';
+          }
+          cl.last_error = `Delivery bounced because the recipient address does not exist (${safeError}). The lead was marked Invalid and added to Suppression so no more emails are sent.`;
+          cl.updated_at = nowIso;
+          dirtyCampaignLeads.set(cl.id, cl);
+
+          lead.verification = 'Invalid';
+          dirtyLeads.set(lead.id, lead);
+          addSuppression(leadEmail, 'bounced', campaign.id, safeError);
+
+          const bounceLog = {
+            id: crypto.randomUUID(),
+            campaign_id: campaign.id,
+            campaign_lead_id: cl.id,
+            lead_id: lead.id,
+            inbox_id: chosenInbox.id,
+            step_number: nextStepNum,
+            variant_id: variant.variantId,
+            event_type: 'bounced',
+            message_id: '',
+            thread_id: cl.thread_id || '',
+            error_message: safeError,
+            created_at: nowIso,
+          };
+          newLogs.push(bounceLog);
+          send_log.push(bounceLog);
+
+          const bounceCheckNow = evaluateBounceThreshold(campaign, send_log, minBounceSample);
+          if (bounceCheckNow.exceeded && campaign.status === 'running') {
+            campaign.status = 'paused';
+            campaign.pause_reason = formatBounceAutoPauseReason(bounceCheckNow);
+            campaign.updated_at = nowIso;
+            dirtyCampaigns.set(campaign.id, campaign);
+            stats.autoPausedCampaigns += 1;
+          }
+          continue;
+        }
+
         if (sendResult.uncertain) {
           chosenInbox.status = 'paused';
-          chosenInbox.pause_reason = 'Uncertain delivery requires reconciliation';
+          chosenInbox.pause_reason = `Mailbox paused after an uncertain send (${safeError}). The mail server did not confirm delivery before timing out, so automatic retries are blocked to prevent duplicates. Check the Sent folder, reconcile via npm run worker:recover, then reactivate this mailbox.`;
           cl.status = 'paused';
-          cl.last_error = sendResult.uncertain
-            ? `Delivery uncertain after checking Sent. ${sendResult.error}`
-            : `Delivery uncertain; check Sent before retrying. ${sendResult.error}`;
+          cl.next_send_at = '';
+          cl.last_error = `Delivery ended without confirmation after checking Sent (${safeError}). Check the Sent folder and reconcile via npm run worker:recover before retrying this lead.`;
         }
         stats.failed += 1;
         chosenInbox.consecutive_errors = Number(chosenInbox.consecutive_errors || 0) + 1;
 
         if (sendResult.isAuth) {
           chosenInbox.status = 'auth_error';
-          chosenInbox.pause_reason = `Auth failure: ${sendResult.error}`;
+          chosenInbox.pause_reason = `Mailbox authentication failed (${safeError}). Your SMTP/IMAP credentials or Gmail OAuth token were rejected. Open Inboxes, update credentials, click Test connection, and reactivate this mailbox.`;
           stats.autoPausedInboxes += 1;
         } else if (chosenInbox.consecutive_errors >= maxInboxConsecutiveErrors) {
           chosenInbox.status = 'paused';
-          chosenInbox.pause_reason = `Repeated send errors (${chosenInbox.consecutive_errors}): ${sendResult.error}`;
+          chosenInbox.pause_reason = `Mailbox auto-paused after ${chosenInbox.consecutive_errors} consecutive send errors (${safeError}). Repeated provider failures can harm deliverability. Open Inboxes, run Test connection to verify the provider, then reactivate this mailbox.`;
           stats.autoPausedInboxes += 1;
         }
         dirtyInboxes.set(chosenInbox.id, chosenInbox);
 
         cl.error_count = Number(cl.error_count || 0) + 1;
-        if (!sendResult.uncertain) cl.last_error = sendResult.error;
+        if (!sendResult.uncertain) {
+          if (!sendResult.isTransient && !sendResult.isAuth) {
+            // Policy, spam, quota, sender, or unclear permanent 5xx: pause lead cleanly WITHOUT suppressing it
+            cl.status = 'paused';
+            cl.next_send_at = '';
+            cl.last_error = `Email was rejected by the mail server (${safeError}). This lead was NOT suppressed because the error did not prove the address does not exist. Check SPF/DKIM/DMARC, provider limits, and email content, then use Retry paused leads in Campaign Stats.`;
+          } else if (cl.error_count >= maxLeadErrors) {
+            cl.status = 'paused';
+            cl.next_send_at = '';
+            cl.last_error = `Lead paused after ${cl.error_count} failed delivery attempts (${safeError}). Repeated temporary or authentication errors stopped automatic retries. Check mailbox health in Inboxes, then use Retry paused leads in Campaign Stats.`;
+          } else {
+            const backoffMs = computeTransientRetryBackoffMs(cl.error_count);
+            const backoffMinutes = Math.max(1, Math.round(backoffMs / 60_000));
+            cl.next_send_at = new Date(nowMs + backoffMs).toISOString();
+            cl.last_error = sendResult.isAuth
+              ? `Mailbox authentication failed on attempt ${cl.error_count} of ${maxLeadErrors} (${safeError}). Credentials were rejected so delivery was deferred for ${backoffMinutes} minutes. Fix credentials in Inboxes and reactivate the mailbox.`
+              : `Temporary delivery error on attempt ${cl.error_count} of ${maxLeadErrors} (${safeError}). The mail provider could not accept the message right now. OutreachFlow will automatically retry after ${backoffMinutes} minutes.`;
+          }
+        }
         if (cl.error_count >= maxLeadErrors) {
           cl.status = 'paused';
+          cl.next_send_at = '';
         }
         cl.updated_at = nowIso;
         dirtyCampaignLeads.set(cl.id, cl);
@@ -660,7 +977,7 @@ async function schedulerTick({
           event_type: 'failed',
           message_id: '',
           thread_id: cl.thread_id || '',
-          error_message: sendResult.error,
+          error_message: safeError,
           created_at: nowIso,
         });
         continue;
@@ -754,8 +1071,10 @@ async function schedulerTick({
       campaigns: Array.from(dirtyCampaigns.values()),
       campaign_leads: Array.from(dirtyCampaignLeads.values()),
       inboxes: Array.from(dirtyInboxes.values()),
+      leads: Array.from(dirtyLeads.values()),
     },
     appends: {
+      suppression_list: newSuppressions,
       send_log: newLogs,
     },
   });
@@ -768,7 +1087,13 @@ export async function runSchedulerTick(options = {}) {
   assertWorkerExecutionAllowed();
   return withWorkerLock(repo, async () => {
     const recovery = await reconcileDeliveries(repo, options.now || new Date());
-    if (recovery.blocked) throw new Error('Accepted delivery reconciliation is blocked; sending is suspended');
+    if (recovery.blocked) {
+      const err = new Error(
+        'Outbound sending was paused because an accepted email delivery could not finish syncing to PostgreSQL. Sending stays suspended to prevent duplicate emails. Stop web and worker, run npm run worker:recover -- inspect, and follow deploy/DEPLOYMENT.md before restarting.'
+      );
+      err.code = 'RECONCILIATION_BLOCKED';
+      throw err;
+    }
     return schedulerTick({ ...options, repo });
   });
 }
